@@ -11,22 +11,16 @@ requires-python = ">=3.12"
 dependencies = [
     # semantic-release is invoked as a subprocess by the version/release
     # helpers, so installing deputy puts it on PATH for the workflows.
-    "python-semantic-release==8.5.1",
-    # GitPython 3.1.60 (2026-08-25) removed `git.Actor.name_email_regex`, which
-    # python-semantic-release reads UNCONDITIONALLY at config load — 8.5.1 at
-    # cli/config.py:294, and its current default branch still does at :745. So
-    # every semantic-release subcommand raises AttributeError the moment an
-    # install picks up 3.1.60, and deputy pins the version of PSR but not of the
-    # library it breaks on.
     #
-    # The failure is quiet, which is why this is pinned rather than left to
-    # chance: `deputy pr-review` catches the exception and degrades its sticky
-    # comment to "Could not determine the next version" while the job still
-    # reports success. A merge then produces a green tick and no release.
+    # Pinned exactly: deputy renders semantic-release's config itself (see
+    # deputy.config.RELEASE_DEFAULTS), and several of its defaults change between
+    # major versions. 10 is the first major whose version_variables take the
+    # `:tf` (tag format) suffix.
     #
-    # Drop this once PSR guards the attribute, or once its pinned version no
-    # longer reads it.
-    "gitpython<3.1.60",
+    # There is no longer a gitpython<3.1.60 pin. GitPython 3.1.60 removed
+    # `git.Actor.name_email_regex`, which semantic-release 8.5.1 read at config
+    # load; 10.7.0 no longer reads it, and runs against GitPython 3.2.
+    "python-semantic-release==10.7.0",
     # comment-preserving YAML edits for the gitops-update command.
     "ruamel.yaml>=0.17",
     # write the rendered semantic-release config (tomllib reads, tomli-w writes).
@@ -72,10 +66,6 @@ hatchling = "*"
 
 [tool.pixi.package.run-dependencies]
 python = ">=3.12"
-python-semantic-release = "==8.5.1"
-# Mirrors the gitpython pin in [project].dependencies above -- see the comment
-# there. Both blocks must carry it: the pip path and the conda path resolve
-# independently, so pinning only one leaves the other able to take 3.1.60.
-gitpython = "<3.1.60"
+python-semantic-release = "==10.7.0"
 "ruamel.yaml" = ">=0.17"
 tomli-w = ">=1.0"

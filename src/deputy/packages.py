@@ -21,7 +21,7 @@ each by its own semantic-release run: its own version files, tag
 GitHub Release. Packages the PR did not touch keep their version.
 
 Two things work differently from the single-package flow, both because
-semantic-release 8 has no notion of paths:
+semantic-release has no notion of paths:
 
 * **The bump comes from the PR, not from the history.** Under ``release-auto`` the
   level is read from the PR title (``fix:`` patch, ``feat:`` minor, ``!`` or

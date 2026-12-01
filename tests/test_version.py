@@ -23,7 +23,7 @@ def cp(stdout="", rc=0, stderr=""):
 # What `semantic-release version --print` really emits when nothing is due: the
 # version on stdout (rprint sends everything else to stderr), so only stderr
 # distinguishes it from a real release. Verified against python-semantic-release
-# 8.5.1.
+# 8.5.1 and 10.7.0.
 NO_RELEASE = {
     "stdout": "0.38.0\n",
     "stderr": "No release will be made, 0.38.0 has already been released!\n",

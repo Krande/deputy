@@ -95,7 +95,7 @@ def test_render_release_config_merges_defaults_with_overrides(tmp_path):
     assert rendered["tag_format"] == "release-{version}"
     assert rendered["version_toml"] == ["action_config.toml:tool.action.version"]
     # defaults preserved
-    assert rendered["commit_parser"] == "angular"
+    assert rendered["commit_parser"] == "conventional"
     assert rendered["remote"]["ignore_token_for_push"] is True
     assert rendered["publish"]["upload_to_vcs_release"] is True
 
