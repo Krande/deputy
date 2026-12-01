@@ -393,11 +393,23 @@ into the captured span, so a `v1.2.3` release lands as `1.2.3`. Put any literal
 ## Release config is self-contained
 
 deputy ships the semantic-release defaults itself (`tag_format = "v{version}"`,
-angular parser, main branch, push over `origin`, upload to the VCS release), so a
+conventional parser, main branch, push over `origin`, upload to the VCS release), so a
 repo needs **no** `action_config.toml` / `[tool.semantic_release]` block. At
 release time deputy renders a config from *its defaults ⊕ your `[release]`
 overrides* and hands that to semantic-release. Override any key under `[release]`
 (e.g. `version_toml`, `tag_format`, `commit_parser_options`).
+
+deputy pins python-semantic-release 10.7.0. Its defaults moved on from 8.5.1,
+which deputy pinned up to v0.10.0, and deputy sets the changed ones back so
+an upgrade does not change how a repo releases: `allow_zero_version = true`
+(otherwise a 0.x project's next release is 1.0.0), `parse_squash_commits` and
+`ignore_merge_commits` off, `changelog.mode = "init"` (regenerate from history)
+and `mask_initial_release = false`. What does change is the stock changelog and
+release-notes template: semantic-release 10 renders one line per commit (the
+subject) under headings like "Features" and "Bug fixes", where 8.5.1 rendered
+whole commit messages. A custom template under `changelog.template_dir` keeps
+working, with one catch: the parser now moves a squash merge's trailing `(#N)`
+from the subject into `commit.linked_merge_request`.
 
 ### Where the version gets written
 
@@ -416,8 +428,20 @@ version_toml = ["pyproject.toml:project.version"]
 version_json = ["src/frontend/package.json", "src/frontend/package-lock.json"]
 ```
 
-`version_variables` builds the pattern `<variable>\s*[:=]\s*"<semver>"` and
-substitutes **every** match. In a `package-lock.json` every dependency carries a
+A `version_variables` entry is `file:variable`, optionally with a third part:
+`:nf` (the default) stamps the bare number, `:tf` stamps it in `tag_format`.
+`:tf` is what keeps a pinned install command current, e.g. a README line
+`pixi global install x --git <url> --tag v1.2.3` with:
+
+```toml
+[release]
+version_variables = ["README.md:--tag:tf"]
+```
+
+The variable is matched literally (not as a regex); the separator after it can
+be `=`, `:`, `==`, `:=`, `@` or a space; quotes around the value are optional.
+
+It substitutes **every** match. In a `package-lock.json` every dependency carries a
 `"version"` key — on one real 230-dependency lock the pattern matches **471
 times** — so pointing it at a lockfile rewrites the whole dependency tree to the
 project version. `version_json` parses the file instead and writes only the
@@ -488,7 +512,7 @@ package's own version files, commit (`<name> <version>`), tag (`app-v1.3.0`) and
 Release. Packages the PR did not touch keep their version. `pr-review` lists the
 next version per touched package in its comment.
 
-Two things differ from a single-package repo, both because semantic-release 8
+Two things differ from a single-package repo, both because semantic-release
 has no notion of paths — reading the commits since a package's last tag would
 also count every other package's commits in that range:
 

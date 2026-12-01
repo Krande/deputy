@@ -33,7 +33,8 @@ _VERSION_RE = re.compile(r"^\d+\.\d+\.\d+")
 
 # semantic-release's way of saying "the version I just printed is the one you
 # already have". It only ever appears on stderr, and only when no release is due.
-# deputy pins python-semantic-release==8.5.1, so the wording is fixed; if it ever
+# deputy pins python-semantic-release exactly (8.5.1 and 10.7.0 word it the same
+# way: "No release will be made, X has already been released!"); if it ever
 # drifted the fallback is benign — deputy would write the already-released
 # version into the JSON files, which is a no-op whenever they are in sync.
 _NO_RELEASE_MARKER = "has already been released"
