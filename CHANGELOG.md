@@ -1,6 +1,15 @@
 # CHANGELOG
 
 
+## v0.12.0 (2026-12-03)
+
+### Features
+
+- Run pr-review on pull_request and tag-on-merge on push
+  ([#24](https://github.com/Krande/deputy/pull/24),
+  [`2bc3ed0`](https://github.com/Krande/deputy/commit/2bc3ed0fddf2553e1a4baeee45578f53e17b1ef3))
+
+
 ## v0.11.0 (2026-12-01)
 
 ### Features
