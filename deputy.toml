@@ -1,5 +1,5 @@
 # deputy's own CI config — deputy dogfoods itself. The pr-review /
-# tag-on-pr-merge workflows install this package from the checkout and call it,
+# tag-on-pr-merge workflows run the action from this checkout (`uses: ./`),
 # so any regression in deputy's CI logic surfaces on deputy's own PRs first.
 #
 # deputy ships the full semantic-release defaults itself (conventional parser, tag

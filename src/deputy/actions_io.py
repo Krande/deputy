@@ -34,17 +34,76 @@ def read_event(path: str | None = None) -> dict:
 
 
 def parse_pull_request(event: dict) -> PullRequestEvent:
+    """The PR in a ``pull_request`` (or legacy ``pull_request_target``) payload.
+
+    Both events carry the same ``pull_request`` object, so one parser serves
+    either. It also accepts a bare REST pull-request object wrapped as
+    ``{"pull_request": pr}``: the list endpoints report a merge as ``merged_at``
+    rather than the webhook's ``merged`` boolean, so either counts.
+    """
     pr = event.get("pull_request", {}) or {}
     base = pr.get("base", {}) or {}
     return PullRequestEvent(
         number=pr.get("number") or event.get("number") or 0,
         title=pr.get("title", "") or "",
         labels=[label["name"] for label in pr.get("labels", []) if "name" in label],
-        merged=bool(pr.get("merged", False)),
+        merged=bool(pr.get("merged") or pr.get("merged_at")),
         base_ref=base.get("ref", "") or "",
         merge_commit_sha=pr.get("merge_commit_sha", "") or "",
         html_url=pr.get("html_url", "") or "",
     )
+
+
+def is_fork_pull_request(event: dict) -> bool:
+    """Does the PR come from another repository (a fork)?
+
+    Under ``pull_request`` such a run gets a read-only ``GITHUB_TOKEN`` and no
+    secrets, so deputy cannot comment or label. Unknown (no repo info) is
+    reported as not-a-fork; the write path still copes if it turns out to be one.
+    """
+    pr = event.get("pull_request", {}) or {}
+    head_repo = ((pr.get("head") or {}).get("repo") or {}).get("full_name")
+    base_repo = ((pr.get("base") or {}).get("repo") or {}).get("full_name")
+    return bool(head_repo and base_repo and head_repo.lower() != base_repo.lower())
+
+
+@dataclass
+class PushEvent:
+    """The parts of a ``push`` payload tag-on-merge needs."""
+
+    sha: str
+    ref: str
+    author_name: str = ""
+    author_email: str = ""
+    message: str = ""
+    deleted: bool = False
+
+
+def is_push_event(event: dict) -> bool:
+    """A ``push`` payload (as opposed to a pull-request one)."""
+    return "pull_request" not in event and ("after" in event or "head_commit" in event)
+
+
+def parse_push(event: dict) -> PushEvent:
+    head = event.get("head_commit") or {}
+    author = head.get("author") or {}
+    return PushEvent(
+        sha=event.get("after") or head.get("id") or "",
+        ref=event.get("ref", "") or "",
+        author_name=author.get("name", "") or "",
+        author_email=author.get("email", "") or "",
+        message=head.get("message", "") or "",
+        deleted=bool(event.get("deleted", False)),
+    )
+
+
+def append_step_summary(text: str, path: str | None = None) -> None:
+    """Append markdown to the job summary (GITHUB_STEP_SUMMARY). No-op outside Actions."""
+    path = path or os.environ.get("GITHUB_STEP_SUMMARY")
+    if not path:
+        return
+    with open(path, "a", encoding="utf-8") as fh:
+        fh.write(text.rstrip("\n") + "\n")
 
 
 def set_output(name: str, value: str, path: str | None = None) -> None:
