@@ -53,7 +53,110 @@ Why this and not `pip install` in a `run:` step:
 
 The action does not check out your repository — add `actions/checkout` before
 it, with whatever `ref`/`fetch-depth` the command needs (`tag-on-merge` needs
-full history and the SSH deploy key).
+full history and the SSH deploy key). The two complete workflows are under
+[Workflows](#workflows-pr-review-and-tag-on-merge).
+
+## Workflows: pr-review and tag-on-merge
+
+`pr-review` runs on **`pull_request`** and `tag-on-merge` on **`push`** to main.
+Neither uses `pull_request_target`, which GitHub blocks on public repositories by
+default (runs end in `startup_failure`). This needs deputy **v0.12.0 or later**;
+older releases only read a `pull_request_target` payload for `tag-on-merge`.
+Newer deputy still accepts the old `pull_request_target` workflows unchanged, so
+repos can move their workflows and their pin independently.
+
+```yaml
+# .github/workflows/pr-review.yaml
+name: Review Pull Request
+on:
+  pull_request:
+    types: [opened, synchronize, edited, labeled, unlabeled, reopened]
+    branches: [main]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: pr-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  pr-review:
+    name: Check Pull Request
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.ref }}   # the base branch, not the PR
+          fetch-depth: 0
+      - uses: Krande/deputy@v0.12.0
+        with:
+          command: pr-review
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          has-source-key: ${{ secrets.SOURCE_KEY != '' }}
+```
+
+```yaml
+# .github/workflows/tag-on-pr-merge.yaml
+name: Create Tag on PR Merge
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+  pull-requests: read
+
+concurrency:
+  group: release-main
+  cancel-in-progress: false
+
+jobs:
+  tag:
+    name: Tag release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}   # main's tip, so queued runs stack
+          fetch-depth: 0
+          ssh-key: ${{ secrets.SOURCE_KEY }}
+      - run: |
+          git config user.name "semantic-release"
+          git config user.email "semantic-release@users.noreply.github.com"
+      - uses: Krande/deputy@v0.12.0
+        with:
+          command: tag-on-merge
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+```
+
+**pr-review on `pull_request`.** Check out the **base** branch
+(`github.event.pull_request.base.ref`): under `pull_request` the default checkout
+is the PR's merge ref, a detached HEAD the version preview cannot run on. On a
+same-repo PR deputy comments and labels as before. A **fork** PR (and a
+Dependabot PR) gets a read-only `GITHUB_TOKEN`: the first write GitHub refuses
+switches deputy to read-only, the checks still run and still pass or fail the
+job, and the review is written to the job summary instead of a comment. A
+label-less fork PR is judged as if it carried the default label — the same
+default `tag-on-merge` applies when it merges.
+
+**tag-on-merge on `push`.** deputy looks the pushed commit's PR up
+(`GET /repos/{owner}/{repo}/commits/{sha}/pulls`) and takes the merged PR whose
+`merge_commit_sha` is that commit — squash, merge and rebase merges all report
+the commit that landed. It then reads that PR's live labels and releases exactly
+as before. A push no merged PR produced — a direct push, a bot commit — releases
+nothing and exits 0 with a log line saying so.
+
+**The release loop.** semantic-release pushes its version commit to main with the
+deploy key, and a deploy-key push *does* start push workflows, so `tag-on-merge`
+runs again on its own release commit. Two independent guards make that run a
+no-op: the commit is authored by `semantic-release` (recognised from the payload,
+before any API call), and no merged PR has it as its merge commit. Tag pushes do
+not match `branches: [main]`, so they never start it. Keep the fixed
+`release-main` concurrency group with `cancel-in-progress: false`, and check out
+the branch rather than the pushed sha: a queued run then starts from main's tip,
+on top of the previous run's release commit, and its own push fast-forwards.
 
 ### Install it as a global CLI
 
@@ -88,7 +191,7 @@ uv tool update-shell          # one-time: add uv's tool dir to PATH, then reopen
 | Command | What it does |
 |---|---|
 | `deputy pr-review` | Check a PR (conventional title + exactly one `release-*` label), compute the next version for information, post/update one sticky comment, set the `review_ok` output, exit non-zero if a check fails. |
-| `deputy tag-on-merge` | On a merged PR, run [python-semantic-release](https://python-semantic-release.readthedocs.io/) per the release label to bump the version, tag `vX.Y.Z`, push it, and cut a GitHub Release. |
+| `deputy tag-on-merge` | On a push to main, find the merged PR that produced it (or read a legacy `pull_request_target` payload), then run [python-semantic-release](https://python-semantic-release.readthedocs.io/) per the release label to bump the version, tag `vX.Y.Z`, push it, and cut a GitHub Release. |
 | `deputy gitops-update` | Bump a container image reference in a gitops YAML file (comment-preserving, matching a k8s `kind`) and commit + push. |
 | `deputy release-watch` | On a schedule, check watched upstream repos for a newer release/tag than the version pinned in this repo, and open (or update) a PR bumping the pin. |
 | `deputy sshkey` | Generate a passphrase-less ed25519 SSH key (e.g. a CI deploy key), remembering the email so it auto-fills next time, into a unique filename. `--print` also dumps the private key for pasting into a secret. |
@@ -357,8 +460,8 @@ Your `pr-review` workflow should therefore trigger on `labeled` as well as
 
 ```yaml
 on:
-  pull_request_target:
-    types: [opened, synchronize, edited, labeled, unlabeled]
+  pull_request:
+    types: [opened, synchronize, edited, labeled, unlabeled, reopened]
 ```
 
 Without `labeled`, adding a release label never re-runs the review, so the green
@@ -534,8 +637,9 @@ failure stops the rest. Without `[[release.packages]]` nothing changes.
 
 ## Releasing
 
-deputy dogfoods its own CI: `pr-review.yaml` and `tag-on-pr-merge.yaml` install
-this package and run it against deputy's own PRs. To cut a release, merge a PR
+deputy dogfoods its own CI: `pr-review.yaml` and `tag-on-pr-merge.yaml` run the
+action from this repository (`uses: ./`) against deputy's own PRs and merges, so
+releasing deputy never depends on a previous deputy release. To cut a release, merge a PR
 carrying exactly one `release-*` label (`release-patch` / `release-minor` /
 `release-major`); `tag-on-merge` then bumps the version (both `pyproject.toml`
 and `src/deputy/__init__.py`), tags `vX.Y.Z`, and publishes a GitHub Release.

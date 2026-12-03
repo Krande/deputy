@@ -10,11 +10,18 @@ from __future__ import annotations
 import pathlib
 from collections.abc import Callable, Sequence
 
-from .actions_io import parse_pull_request
+from .actions_io import (
+    PullRequestEvent,
+    is_fork_pull_request,
+    is_push_event,
+    parse_pull_request,
+    parse_push,
+)
+from .actions_io import append_step_summary as _append_step_summary
 from .actions_io import set_output as _set_output
 from .comment import MARKER, render_body
 from .config import fill_template
-from .github import GitHubClient, upsert_sticky_comment
+from .github import GitHubClient, GitHubError, upsert_sticky_comment
 from .gitops import container_images, set_container_images, set_image
 from .gitutils import commit_and_push, commit_to_branch, seed_title_commit
 from .labels import DEFAULT_LABEL, LABEL_PALETTE, SILENCE_LABEL, BumpDecision, decide_bump
@@ -42,6 +49,41 @@ from .release_watch import (
 from .sshkey import key_basename, keygen_argv, resolve_email, unique_path
 from .version import package_version_lines, run_package_release, run_release, version_line_for
 
+#: HTTP statuses that mean "this token may not write here". 403 is what a
+#: read-only GITHUB_TOKEN gets ("Resource not accessible by integration"): a fork
+#: PR under `pull_request`, or a Dependabot PR.
+_READ_ONLY_STATUSES = (401, 403)
+
+
+class _PrWriter:
+    """Runs pr-review's PR writes, switching to read-only on the first refusal.
+
+    Under ``pull_request`` a fork PR's token cannot comment or label. That is not
+    a failure of the review: the checks still decide pass/fail, and the comment
+    goes to the job summary instead. Any other API error still raises.
+    """
+
+    def __init__(self, *, fork: bool) -> None:
+        self.fork = fork
+        self.read_only = False
+
+    def __call__(self, what: str, fn: Callable[..., object], *args: object) -> bool:
+        if self.read_only:
+            return False
+        try:
+            fn(*args)
+        except GitHubError as exc:
+            if exc.status not in _READ_ONLY_STATUSES:
+                raise
+            self.read_only = True
+            why = "a fork PR's token is read-only" if self.fork else "the token is read-only"
+            print(
+                f"deputy: cannot {what} (HTTP {exc.status}; {why}). Running the checks "
+                "without writing to the PR; the review goes to the job summary."
+            )
+            return False
+        return True
+
 
 def pr_review(
     event: dict,
@@ -57,8 +99,16 @@ def pr_review(
     set_output_fn: Callable[[str, str], None] | None = None,
     packages: Sequence[Package] = (),
     package_lines_fn: Callable[[BumpDecision, str, Sequence[Package]], str] | None = None,
+    summary_fn: Callable[[str], None] | None = None,
 ) -> int:
     """Run the PR-review checks, post/refresh the sticky comment, set review_ok.
+
+    Reads the PR from a ``pull_request`` payload (or a legacy
+    ``pull_request_target`` one; the PR object is the same). Under
+    ``pull_request`` a fork PR gets a read-only token: the first write GitHub
+    refuses (403) switches deputy to read-only, the checks still run and still
+    pass or fail, and the comment body is written to the job summary
+    (``summary_fn``, default ``$GITHUB_STEP_SUMMARY``) and the log instead.
 
     With ``packages`` (``[[release.packages]]``) the version bullet becomes one line
     per package the PR's files touch, each with the version and tag it would get.
@@ -76,8 +126,10 @@ def pr_review(
     version_line_fn = version_line_fn or (lambda d: version_line_for(d, config_file))
     seed_fn = seed_fn or seed_title_commit
     set_output_fn = set_output_fn or _set_output
+    summary_fn = summary_fn or _append_step_summary
 
     pr = parse_pull_request(event)
+    write = _PrWriter(fork=is_fork_pull_request(event))
 
     # Labels come from the API, not from the event payload.
     #
@@ -100,12 +152,13 @@ def pr_review(
 
     if ensure_labels:
         for name, color in LABEL_PALETTE.items():
-            client.ensure_label(name, color)
+            write("create labels", client.ensure_label, name, color)
 
     # Default a missing release-* label to the configured default (and reflect
-    # it locally).
+    # it locally). Read-only, the label cannot be applied, but the decision is
+    # still made as if it were -- tag-on-merge falls back to the same default.
     if not any(label.startswith("release-") for label in labels):
-        client.add_labels(pr.number, [default_label])
+        write("label the PR", client.add_labels, pr.number, [default_label])
         labels.append(default_label)
 
     decision = decide_bump(labels, default_label)
@@ -119,8 +172,9 @@ def pr_review(
     # straight back). Only ever the repo's own default, never a second explicit
     # label.
     superseded = decision.superseded_default
+    removed = False
     if superseded is not None and superseded in labels:
-        client.remove_label(pr.number, superseded)
+        removed = write("remove a label", client.remove_label, pr.number, superseded)
         labels.remove(superseded)
 
     checks = PrChecks(
@@ -135,18 +189,108 @@ def pr_review(
         version_line = (package_lines_fn or package_version_lines)(decision, pr.title, touched)
     else:
         version_line = version_line_fn(decision)
-    note = (
-        f"Removed the default `{superseded}` label — `{decision.label}` supersedes it."
-        if superseded is not None
-        else None
-    )
+    if superseded is None:
+        note = None
+    elif removed or not write.read_only:
+        note = f"Removed the default `{superseded}` label — `{decision.label}` supersedes it."
+    else:
+        note = (
+            f"The default `{superseded}` label should be removed — `{decision.label}` "
+            "supersedes it (deputy could not remove it with a read-only token)."
+        )
     body = marker + "\n" + render_body(checks, version_line, note=note)
 
     if SILENCE_LABEL not in labels:
-        upsert_sticky_comment(client, pr.number, marker, body)
+        write("comment on the PR", upsert_sticky_comment, client, pr.number, marker, body)
+
+    if write.read_only:
+        # The comment could not be posted; leave the review where a reader of
+        # the run will find it, rather than nowhere.
+        summary = render_body(checks, version_line, note=note)
+        print(summary)
+        summary_fn(f"## deputy pr-review (PR #{pr.number})\n\n{summary}\n")
 
     set_output_fn("review_ok", "true" if checks.ok else "false")
     return 0 if checks.ok else 1
+
+
+#: The identity semantic-release commits as: its own default ``commit_author``
+#: (``semantic-release <semantic-release>``) and the ``git config user.name``
+#: deputy's workflow templates set before tag-on-merge.
+RELEASE_COMMIT_AUTHOR = "semantic-release"
+
+#: How often, and how far apart, to ask GitHub for a pushed commit's PR before
+#: concluding there is none. The association is normally there by the time the
+#: push workflow starts; the retries cover the odd case where it lags.
+PR_LOOKUP_ATTEMPTS = 3
+PR_LOOKUP_DELAY_S = 5.0
+
+
+def is_release_commit(author_name: str, author_email: str) -> bool:
+    """Was this commit made by semantic-release (i.e. by deputy's own release)?"""
+    name = author_name.strip().lower()
+    email = author_email.strip().lower()
+    return name == RELEASE_COMMIT_AUTHOR or email.split("@", 1)[0] == RELEASE_COMMIT_AUTHOR
+
+
+def merged_pr_for_push(
+    event: dict,
+    client: GitHubClient,
+    *,
+    sleep_fn: Callable[[float], None] | None = None,
+    attempts: int = PR_LOOKUP_ATTEMPTS,
+    delay: float = PR_LOOKUP_DELAY_S,
+) -> PullRequestEvent | None:
+    """The merged PR whose merge produced the pushed commit, or None (with a log line).
+
+    Found with ``GET /commits/{sha}/pulls``, keeping only a PR that is merged and
+    whose ``merge_commit_sha`` *is* the pushed sha -- a squash, merge or rebase
+    merge all report the commit that landed on main there. An open PR whose
+    branch merely contains the commit is never mistaken for it.
+
+    The release-loop guard. semantic-release pushes its version commit to main
+    with the SOURCE_KEY deploy key, and a deploy-key push *does* start push
+    workflows, so tag-on-merge runs again on its own release commit. Two
+    independent checks make that run a no-op:
+
+    1. the head commit is authored by ``semantic-release`` -- recognised from the
+       payload, before any API call;
+    2. failing that, the commit has no merged PR whose merge commit it is (a
+       release commit is a direct push), so there is nothing to release.
+
+    The same no-PR rule makes direct pushes and bot commits release nothing.
+    """
+    sleep_fn = sleep_fn or _sleep
+    push = parse_push(event)
+    if push.deleted or not push.sha or set(push.sha) == {"0"}:
+        print("Push deleted the branch; nothing to release.")
+        return None
+    if is_release_commit(push.author_name, push.author_email):
+        print(
+            f"{push.sha[:12]} is a release commit by {push.author_name or push.author_email}; "
+            "nothing to release (release-loop guard)."
+        )
+        return None
+
+    for attempt in range(1, attempts + 1):
+        for pr in client.list_commit_pulls(push.sha):
+            if pr.get("merged_at") and pr.get("merge_commit_sha") == push.sha:
+                found = parse_pull_request({"pull_request": pr})
+                print(f"{push.sha[:12]} is the merge of PR #{found.number}: {found.title}")
+                return found
+        if attempt < attempts:
+            sleep_fn(delay)
+    print(
+        f"No merged pull request is associated with {push.sha[:12]} (a direct push, a bot "
+        "commit or a release commit); nothing to release."
+    )
+    return None
+
+
+def _sleep(seconds: float) -> None:
+    import time
+
+    time.sleep(seconds)
 
 
 def tag_on_merge(
@@ -160,8 +304,19 @@ def tag_on_merge(
     client: GitHubClient | None = None,
     changed_files_fn: Callable[[str | None], list[str]] | None = None,
     package_release_fn: Callable[[Package, str, object], int] | None = None,
+    sleep_fn: Callable[[float], None] | None = None,
 ) -> int:
     """On a merged PR, run semantic-release to tag/release per the release label.
+
+    Two event shapes are accepted:
+
+    * ``push`` to main (the current workflow template): the PR is looked up from
+      the pushed commit -- see :func:`merged_pr_for_push`, which is also where the
+      release-loop guard lives. A push that no merged PR produced (a direct push,
+      a bot commit, deputy's own release commit) releases nothing and exits 0.
+      Needs ``client``.
+    * ``pull_request_target`` ``closed`` (older pins' workflows): the PR comes
+      from the payload, as before.
 
     With ``packages`` (``[[release.packages]]``, see :mod:`deputy.packages`) each
     package the merge commit touched is released on its own, at the label's level
@@ -188,10 +343,18 @@ def tag_on_merge(
         lambda flag: run_release(config_file, flag, version_json=version_json)
     )
 
-    pr = parse_pull_request(event)
-    if not pr.merged:
-        print("PR is not merged; nothing to do.")
-        return 0
+    if is_push_event(event):
+        if client is None:
+            raise ValueError("tag_on_merge on a push event needs a GitHub client")
+        found = merged_pr_for_push(event, client, sleep_fn=sleep_fn)
+        if found is None:
+            return 0
+        pr = found
+    else:
+        pr = parse_pull_request(event)
+        if not pr.merged:
+            print("PR is not merged; nothing to do.")
+            return 0
 
     decision = decide_bump(pr.labels, default_label)
     if not decision.release:

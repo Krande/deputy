@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from deputy.github import Comment, PullRequest, Release
+from deputy.github import Comment, GitHubError, PullRequest, Release
 
 
 class FakeGitHubClient:
@@ -26,17 +26,36 @@ class FakeGitHubClient:
         # [[release.packages]]: files per PR, and the Releases deputy created.
         self.pr_files: dict[int, list[str]] = {}
         self.created_releases: list[tuple[str, str, str]] = []
+        # tag-on-merge on push: commit sha -> REST pull-request objects, and
+        # every sha looked up (so a test can tell the guard made no API call).
+        self.commit_pulls: dict[str, list[dict]] = {}
+        self.commit_pull_lookups: list[str] = []
+        # A fork PR under `pull_request`: every write is refused with a 403,
+        # the way GitHub answers a read-only GITHUB_TOKEN.
+        self.read_only = False
+        self.refused_writes = 0
+
+    def _refuse_if_read_only(self) -> None:
+        if self.read_only:
+            self.refused_writes += 1
+            raise GitHubError(
+                "POST .../issues failed: HTTP 403 Forbidden -- "
+                "Resource not accessible by integration",
+                status=403,
+            )
 
     def list_comments(self, issue: int) -> list[Comment]:
         return list(self.comments)
 
     def create_comment(self, issue: int, body: str) -> Comment:
+        self._refuse_if_read_only()
         self._next_id += 1
         comment = Comment(self._next_id, body)
         self.comments.append(comment)
         return comment
 
     def update_comment(self, comment_id: int, body: str) -> None:
+        self._refuse_if_read_only()
         for i, comment in enumerate(self.comments):
             if comment.id == comment_id:
                 self.comments[i] = Comment(comment_id, body)
@@ -44,6 +63,7 @@ class FakeGitHubClient:
         raise KeyError(comment_id)
 
     def ensure_label(self, name: str, color: str) -> None:
+        self._refuse_if_read_only()
         self.ensured_labels.append((name, color))
 
     def list_labels(self, issue: int) -> list[str]:
@@ -55,11 +75,13 @@ class FakeGitHubClient:
         return list(self.labels.get(issue, []))
 
     def add_labels(self, issue: int, labels: list[str]) -> None:
+        self._refuse_if_read_only()
         self.added_labels.extend(labels)
         current = self.labels.setdefault(issue, [])
         current.extend(name for name in labels if name not in current)
 
     def remove_label(self, issue: int, name: str) -> None:
+        self._refuse_if_read_only()
         self.removed_labels.append(name)
         current = self.labels.setdefault(issue, [])
         if name in current:
@@ -98,6 +120,53 @@ class FakeGitHubClient:
 
     def create_release(self, tag: str, name: str, body: str) -> None:
         self.created_releases.append((tag, name, body))
+
+    # ── tag-on-merge on push ─────────────────────────────────────────────────
+    def list_commit_pulls(self, sha: str) -> list[dict]:
+        self.commit_pull_lookups.append(sha)
+        return list(self.commit_pulls.get(sha, []))
+
+
+def push_event(
+    *,
+    sha: str = "a" * 40,
+    author: str = "Some Dev",
+    email: str = "dev@example.com",
+    message: str = "feat: something (#7)",
+    ref: str = "refs/heads/main",
+) -> dict:
+    """Build a minimal `push` event payload."""
+    return {
+        "ref": ref,
+        "before": "b" * 40,
+        "after": sha,
+        "deleted": False,
+        "head_commit": {
+            "id": sha,
+            "message": message,
+            "author": {"name": author, "email": email},
+        },
+    }
+
+
+def api_pr(
+    *,
+    number: int = 7,
+    title: str = "feat: something",
+    labels: list[str] | None = None,
+    merge_commit_sha: str = "a" * 40,
+    merged: bool = True,
+) -> dict:
+    """A REST pull-request object as `GET /commits/{sha}/pulls` returns it."""
+    return {
+        "number": number,
+        "title": title,
+        "labels": [{"name": name} for name in (labels or [])],
+        "merged_at": "2026-12-03T09:08:00Z" if merged else None,
+        "merge_commit_sha": merge_commit_sha,
+        "base": {"ref": "main"},
+        "html_url": f"https://github.com/o/r/pull/{number}",
+    }
 
 
 def pr_event(

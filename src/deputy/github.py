@@ -71,6 +71,8 @@ class GitHubClient(Protocol):
     # [[release.packages]]: which files a PR touches, and a Release per package tag.
     def list_pr_files(self, number: int) -> list[str]: ...
     def create_release(self, tag: str, name: str, body: str) -> None: ...
+    # tag-on-merge on `push`: the PR(s) a commit belongs to (raw REST objects).
+    def list_commit_pulls(self, sha: str) -> list[dict]: ...
 
 
 class RestGitHubClient:
@@ -192,6 +194,18 @@ class RestGitHubClient:
     def create_release(self, tag: str, name: str, body: str) -> None:
         """Publish a GitHub Release for an existing ``tag``."""
         self._request("POST", "/releases", {"tag_name": tag, "name": name, "body": body})
+
+    def list_commit_pulls(self, sha: str) -> list[dict]:
+        """The pull requests associated with commit ``sha`` (``/commits/{sha}/pulls``).
+
+        For a commit on the default branch GitHub lists the merged PR that
+        introduced it; open PRs whose head contains it can appear too, which is
+        why the caller matches on ``merge_commit_sha``. Returned as the raw REST
+        objects -- they carry the title, labels, ``merged_at`` and
+        ``merge_commit_sha`` tag-on-merge reads.
+        """
+        data = self._request("GET", f"/commits/{urllib.parse.quote(sha)}/pulls?per_page=100")
+        return list(data or [])
 
     def latest_release(self, repo: str) -> Release | None:
         """Latest published GitHub Release of ``repo`` (owner/name), or None."""

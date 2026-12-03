@@ -6,8 +6,8 @@ Config comes from three layers, most-specific first:
 
 Usage (in a workflow, after installing deputy):
 
-    deputy pr-review
-    deputy tag-on-merge
+    deputy pr-review        # on: pull_request
+    deputy tag-on-merge     # on: push to main (or a legacy pull_request_target closed)
     deputy gitops-update --target web-app-beta --tag sha-abc-42   # from deputy.toml
     deputy gitops-update --all --tag sha-abc-42                       # every target
     deputy gitops-update --image ghcr.io/o/a:1.2.3 \\                  # ad-hoc, no toml
@@ -18,6 +18,7 @@ Usage (in a workflow, after installing deputy):
 
 Env used:
     GITHUB_TOKEN        REST auth for comments/labels (pr-review)
+    GH_TOKEN            REST auth for tag-on-merge (the pushed commit's PR, Releases)
     GH_TOKEN            REST auth for release-watch (bump PRs; also the upstream
                         lookup unless DEPUTY_UPSTREAM_API_URL is set)
     DEPUTY_API_URL      REST base of the forge hosting the release-watch PRs
@@ -44,7 +45,7 @@ import pathlib
 import subprocess
 import sys
 
-from .actions_io import read_event
+from .actions_io import is_push_event, read_event
 from .comment import MARKER
 from .config import (
     compose_image,
@@ -96,12 +97,16 @@ def cmd_pr_review(args: argparse.Namespace) -> int:
 def cmd_tag_on_merge(args: argparse.Namespace) -> int:
     cfg = load_config(args.config)
     packages = release_packages(cfg)
+    event = read_event()
     client = None
-    if packages:  # deputy creates the per-package GitHub Releases itself
+    # The client finds a pushed commit's PR (push trigger) and creates the
+    # per-package GitHub Releases ([[release.packages]]). A legacy
+    # pull_request_target run without packages needs neither.
+    if packages or is_push_event(event):
         token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN", "")
-        client = RestGitHubClient(token, os.environ["GITHUB_REPOSITORY"])
+        client = RestGitHubClient(token, os.environ["GITHUB_REPOSITORY"], api=_consumer_api())
     return tag_on_merge(
-        read_event(),
+        event,
         config_file=_release_config_path(cfg),
         default_label=resolve_default_label(cfg),
         version_json=version_json_paths(cfg),

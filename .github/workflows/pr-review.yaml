@@ -1,13 +1,21 @@
 name: Review Pull Request
 
-# deputy reviews its OWN pull requests — dogfooding. It installs the package from
-# the checked-out base ref and runs `deputy pr-review`, which checks the PR
-# (conventional title + exactly one release-* label), computes the next version
-# for information, and posts/updates a single sticky comment. If the package's
-# own CI logic regresses, it shows up here first.
+# deputy reviews its OWN pull requests -- dogfooding. It runs the action from
+# this repository (`uses: ./`), so the review never waits on a deputy release.
+# `deputy pr-review` checks the PR (conventional title + exactly one release-*
+# label), computes the next version for information, and posts/updates a single
+# sticky comment.
 #
-# pull_request_target so the job (and GITHUB_TOKEN) can comment + label even on
-# fork PRs. It checks out the BASE ref only and never runs any PR-head code.
+# `pull_request`, not `pull_request_target`: GitHub blocks the latter on public
+# repositories by default. On a same-repo PR the token can comment and label as
+# before. On a fork PR it is read-only, so deputy still runs the checks (and
+# still passes or fails the job) but writes the review to the job summary
+# instead of a comment.
+#
+# The checkout is the BASE branch, not the PR's merge ref: the version preview
+# seeds the PR title as a commit on top of the base history, and semantic-release
+# needs to be on a branch for that. It also means the action that runs is the
+# base branch's deputy, not code from the PR.
 #
 # `labeled` matters as much as `unlabeled`: without it, adding a release-* label
 # never re-runs the review, so the green tick you merge on was calculated
@@ -17,8 +25,8 @@ name: Review Pull Request
 # adds nothing and removes nothing.
 
 on:
-  pull_request_target:
-    types: [opened, synchronize, edited, labeled, unlabeled]
+  pull_request:
+    types: [opened, synchronize, edited, labeled, unlabeled, reopened]
     branches: [main]
 
 permissions:
@@ -37,18 +45,12 @@ jobs:
       - name: Checkout base ref (full history for the version calc)
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.ref }}   # base branch — never the untrusted PR head
+          ref: ${{ github.event.pull_request.base.ref }}   # never the PR head
           fetch-depth: 0
 
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      - name: Install deputy (from this repo — dogfooding)
-        run: pip install .
-
       - name: Review the PR (checks + sticky comment); fails if a check fails
-        run: deputy pr-review
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          HAS_SOURCE_KEY: ${{ secrets.SOURCE_KEY != '' }}
+        uses: ./
+        with:
+          command: pr-review
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          has-source-key: ${{ secrets.SOURCE_KEY != '' }}
