@@ -23,6 +23,9 @@ class FakeGitHubClient:
         self.tags: dict[str, list[str]] = {}
         self.pulls: list[PullRequest] = []
         self._next_pr = 100
+        # Release metadata by (repo, tag), and upstream files by (repo, ref, path).
+        self.release_meta: dict[tuple[str, str], Release] = {}
+        self.files: dict[tuple[str, str, str], str] = {}
         # [[release.packages]]: files per PR, and the Releases deputy created.
         self.pr_files: dict[int, list[str]] = {}
         self.created_releases: list[tuple[str, str, str]] = []
@@ -90,7 +93,19 @@ class FakeGitHubClient:
     # ── release-watch surface ────────────────────────────────────────────────
     def latest_release(self, repo: str) -> Release | None:
         tag = self.releases.get(repo)
-        return Release(tag) if tag else None
+        if not tag:
+            return None
+        return self.release_meta.get((repo, tag)) or Release(tag)
+
+    def release_by_tag(self, repo: str, tag: str) -> Release | None:
+        if (repo, tag) in self.release_meta:
+            return self.release_meta[(repo, tag)]
+        if tag == self.releases.get(repo) or tag in self.tags.get(repo, []):
+            return Release(tag)
+        return None
+
+    def read_file(self, repo: str, path: str, ref: str) -> str | None:
+        return self.files.get((repo, ref, path))
 
     def list_tags(self, repo: str) -> list[str]:
         return list(self.tags.get(repo, []))
@@ -103,14 +118,16 @@ class FakeGitHubClient:
 
     def create_pull_request(self, *, head: str, base: str, title: str, body: str) -> PullRequest:
         self._next_pr += 1
-        pr = PullRequest(self._next_pr, head, title, body)
+        pr = PullRequest(
+            self._next_pr, head, title, body, f"https://forge.test/pull/{self._next_pr}"
+        )
         self.pulls.append(pr)
         return pr
 
     def update_pull_request(self, number: int, *, title: str, body: str) -> None:
         for i, pr in enumerate(self.pulls):
             if pr.number == number:
-                self.pulls[i] = PullRequest(number, pr.head, title, body)
+                self.pulls[i] = PullRequest(number, pr.head, title, body, pr.url)
                 return
         raise KeyError(number)
 
@@ -200,3 +217,30 @@ class OutputRecorder:
 
     def __call__(self, name: str, value: str) -> None:
         self.values[name] = value
+
+
+class FakeAvailability:
+    """In-memory conda channels and registry tags for the availability gates."""
+
+    def __init__(self) -> None:
+        # (channel, package) -> {version: upload date or None}
+        self.conda: dict[tuple[str, str], dict[str, str | None]] = {}
+        # image refs "<ref>:<tag>" that exist
+        self.images: set[str] = set()
+        self.conda_calls: list[tuple[str, str, tuple[str, ...], str]] = []
+        self.image_calls: list[tuple[str, str, str]] = []
+
+    def publish(self, channel: str, package: str, *versions: str, date: str | None = None) -> None:
+        bucket = self.conda.setdefault((channel, package), {})
+        for v in versions:
+            bucket[v] = date
+
+    def conda_versions(
+        self, channel: str, package: str, subdirs: tuple[str, ...], token: str = ""
+    ) -> dict[str, str | None]:
+        self.conda_calls.append((channel, package, subdirs, token))
+        return dict(self.conda.get((channel, package), {}))
+
+    def image_exists(self, ref: str, tag: str, token: str = "") -> bool:
+        self.image_calls.append((ref, tag, token))
+        return f"{ref}:{tag}" in self.images

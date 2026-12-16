@@ -285,3 +285,126 @@ def render_image_pr_body(
         f"Upstream: `{upstream_repo}` — latest release.\n\n"
         f"_Opened automatically by `deputy release-watch`._\n"
     )
+
+
+# ── groups, follows, gates, pins ─────────────────────────────────────────────
+# The pieces below serve the plan/apply engine in :mod:`deputy.release_watch_plan`
+# (groups, ``follows``, ``available`` gates, ``run`` commands, ``--json``).
+
+DEFAULT_GROUP_PR_TITLE = "chore: bump {summary}"
+GROUP_MARKER_TEMPLATE = "<!-- deputy-release-watch-group:{name} -->"
+ON_WAITING_CHOICES = ("hold", "wait")
+DEFAULT_ON_WAITING = "hold"
+SOURCE_CHOICES = ("github", "conda")
+
+
+def target_locations(target: dict) -> list[tuple[str, str]]:
+    """The ``(file, pattern)`` pairs a pattern target rewrites.
+
+    ``locations = [{file, pattern}, ...]`` gives each file its own pattern -- one
+    version written in several shapes (``"1.2.3"`` in one file, ``"==1.2.3"`` in
+    another). The older ``file``/``files`` + ``pattern`` spelling is one pattern
+    for every file and stays valid; mixing the two is a config error.
+    """
+    name = target.get("name")
+    locs = target.get("locations")
+    if locs is None:
+        return [(f, target["pattern"]) for f in target_files(target)]
+    if any(target.get(k) is not None for k in ("file", "files", "pattern")):
+        raise KeyError(
+            f"release_watch target {name!r}: set locations, or file/files + pattern, not both"
+        )
+    if isinstance(locs, dict) or not locs:
+        raise KeyError(f"release_watch target {name!r}: locations must be a non-empty list")
+    out = []
+    for loc in locs:
+        if not isinstance(loc, dict) or not loc.get("file") or not loc.get("pattern"):
+            raise KeyError(
+                f"release_watch target {name!r}: each location needs a file and a pattern"
+            )
+        out.append((loc["file"], loc["pattern"]))
+    return out
+
+
+def find_all_pinned(text: str, pattern: str) -> list[str]:
+    """Every version ``pattern`` captures in ``text`` (group 1, else the whole match)."""
+    return [m.group(1) if m.groups() else m.group(0) for m in re.finditer(pattern, text)]
+
+
+def env_name(prefix: str, name: str) -> str:
+    """``DEPUTY_VERSION`` + ``my-lib`` -> ``DEPUTY_VERSION_MY_LIB``."""
+    return f"{prefix}_{re.sub(r'[^A-Za-z0-9]', '_', name).upper()}"
+
+
+def parse_pin_args(values: list[str]) -> dict[str, str]:
+    """``["a=1.2.3", "b=v2.0.0"]`` -> ``{"a": "1.2.3", "b": "2.0.0"}``.
+
+    ``name=latest`` is accepted and means "not forced", so a caller that always
+    passes every name can still ask for the newest of some of them.
+    """
+    out: dict[str, str] = {}
+    for raw in values:
+        name, sep, version = raw.partition("=")
+        name, version = name.strip(), version.strip().lstrip("=").strip()
+        if not sep or not name or not version:
+            raise ValueError(f"--pin {raw!r}: expected name=version")
+        if name in out:
+            raise ValueError(f"--pin {name!r} given twice")
+        if version != "latest" and parse_version(version) is None:
+            raise ValueError(f"--pin {raw!r}: {version!r} is not a version")
+        out[name] = "latest" if version == "latest" else normalize_version(version)
+    return out
+
+
+# ── version specs (the ``follows.range`` check) ──────────────────────────────
+# A range read out of an upstream file is written the way that ecosystem writes
+# it: conda/pixi (">=1.2,<1.3", "1.2.*", "1.2"), pip ("~=1.2", "==1.2.*").
+# `,` is AND, `|` is OR.
+
+_CLAUSE_RE = re.compile(r"^(>=|<=|==|!=|~=|>|<|=)?\s*v?([0-9][0-9A-Za-z.+-]*?)(\.\*)?$")
+
+
+def _prefix_match(version: str, prefix: str) -> bool:
+    want = prefix.split(".")
+    got = normalize_version(version).split("-")[0].split(".")
+    got += ["0"] * (len(want) - len(got))
+    return [p.lstrip("0") or "0" for p in got[: len(want)]] == [p.lstrip("0") or "0" for p in want]
+
+
+def _clause_ok(version: str, clause: str) -> bool:
+    clause = clause.strip()
+    if clause in ("", "*"):
+        return True
+    m = _CLAUSE_RE.match(clause)
+    if not m:
+        raise ValueError(f"cannot read version spec clause {clause!r}")
+    op, ref, star = m.group(1) or "", m.group(2), m.group(3)
+    if star:
+        hit = _prefix_match(version, ref)
+        return not hit if op == "!=" else hit
+    if op == "=" or (not op and ref.count(".") < 2):
+        return _prefix_match(version, ref)
+    if op == "~=":
+        parts = ref.split(".")
+        return compare_versions(version, ref) >= 0 and _prefix_match(
+            version, ".".join(parts[:-1]) or parts[0]
+        )
+    c = compare_versions(version, ref)
+    return {
+        ">=": c >= 0,
+        "<=": c <= 0,
+        ">": c > 0,
+        "<": c < 0,
+        "==": c == 0,
+        "!=": c != 0,
+        "": c == 0,
+    }[op]
+
+
+def spec_satisfied(version: str, spec: str) -> bool:
+    """Does ``version`` satisfy ``spec`` (``,`` = AND, ``|`` = OR)?
+
+    Raises ``ValueError`` on a clause it cannot read -- a range it does not
+    understand must not silently pass.
+    """
+    return any(all(_clause_ok(version, c) for c in alt.split(",")) for alt in spec.split("|"))

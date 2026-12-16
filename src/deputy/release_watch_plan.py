@@ -1,0 +1,904 @@
+"""release-watch's plan/apply engine: groups, follows, gates, run commands, --json.
+
+The original release-watch flow (:func:`deputy.flows.release_watch`) bumps one
+target per PR, straight from "upstream is newer" to an open PR. This engine
+splits that into steps a caller can stop between, which is what an outside tool
+needs to drive it:
+
+1. **resolve** each target to a :class:`TargetResult` -- from, to, tag, url,
+   date, status (``ok`` / ``waiting`` / ``not-newer`` / ``error``) and notes --
+   without touching the checkout;
+2. **apply** a unit (one group, or one ungrouped target): rewrite the pins, then
+   run its ``run`` commands (re-lock, checks); any failure aborts the unit;
+3. **commit, push and open/update the PR** for the unit.
+
+``--dry-run`` stops after 1, ``--no-commit`` after 2, a normal run does all
+three. ``--publish`` performs only 3, from the JSON a ``--no-commit`` run
+printed -- so the half that needs a private network (resolving, re-locking) and
+the half that needs push credentials can run on different machines.
+
+Every side effect is injected, as in :mod:`deputy.flows`, so all of it runs under
+pytest without a network or a repository.
+"""
+
+from __future__ import annotations
+
+import os
+import pathlib
+import subprocess
+import tempfile
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field
+from typing import Any
+
+from .availability import DEFAULT_SUBDIRS, Availability, AvailabilityError
+from .config import fill_template
+from .github import GitHubClient, GitHubError, Release
+from .release_watch import (
+    DEFAULT_BRANCH_PREFIX,
+    DEFAULT_GROUP_PR_TITLE,
+    DEFAULT_LABELS,
+    DEFAULT_ON_WAITING,
+    DEFAULT_PR_TITLE,
+    GROUP_MARKER_TEMPLATE,
+    MARKER_TEMPLATE,
+    ON_WAITING_CHOICES,
+    SOURCE_CHOICES,
+    compare_versions,
+    env_name,
+    find_all_pinned,
+    find_pinned,
+    is_newer,
+    normalize_version,
+    oldest_version,
+    parse_version,
+    pick_latest_tag,
+    replace_pinned,
+    spec_satisfied,
+    target_locations,
+)
+
+#: Identifies the JSON document. Bumped only on an incompatible change; fields
+#: may be added within a version.
+SCHEMA = "deputy.release-watch/1"
+
+MODE_DRY_RUN = "dry-run"
+MODE_NO_COMMIT = "no-commit"
+MODE_PUSH = "push"
+MODE_PUBLISH = "publish"
+
+# How much of a failing command's output travels in the JSON / summary.
+OUTPUT_TAIL_CHARS = 6000
+
+Log = Callable[[str], None]
+RunCmd = Callable[[str, str, dict[str, str]], tuple[int, str]]
+
+
+class ResolveError(Exception):
+    """A target cannot be resolved; the message is the reason, for the report."""
+
+
+# ── results ──────────────────────────────────────────────────────────────────
+
+
+@dataclass
+class TargetResult:
+    name: str
+    display: str
+    repo: str | None
+    source: str
+    from_: str | None = None
+    to: str | None = None
+    tag: str | None = None
+    url: str | None = None
+    date: str | None = None
+    status: str = "not-newer"
+    forced: bool = False
+    follows: str | None = None
+    notes: list[str] = field(default_factory=list)
+
+    def as_json(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "repo": self.repo,
+            "source": self.source,
+            "from": self.from_,
+            "to": self.to,
+            "tag": self.tag,
+            "url": self.url,
+            "date": self.date,
+            "status": self.status,
+            "forced": self.forced,
+            "follows": self.follows,
+            "notes": list(self.notes),
+        }
+
+
+@dataclass
+class Unit:
+    """One PR's worth of work: a group, or a single ungrouped target."""
+
+    kind: str  # "group" | "target"
+    name: str
+    targets: list[str]
+    branch: str
+    pr_title: str
+    labels: list[str]
+    run: list[str]
+    on_waiting: str
+    pr_body: str
+    label_on_update: bool
+    marker: str
+
+
+@dataclass
+class UnitResult:
+    unit: Unit
+    base: str
+    status: str = "unchanged"
+    title: str = ""
+    body: str = ""
+    files: list[str] = field(default_factory=list)
+    commands: list[dict[str, Any]] = field(default_factory=list)
+    pr: dict[str, Any] | None = None
+    error: str | None = None
+    targets: list[TargetResult] = field(default_factory=list)
+
+    def as_json(self) -> dict[str, Any]:
+        return {
+            "kind": self.unit.kind,
+            "name": self.unit.name,
+            "status": self.status,
+            "branch": self.unit.branch,
+            "base": self.base,
+            "title": self.title,
+            "body": self.body,
+            "labels": list(self.unit.labels),
+            "label_on_update": self.unit.label_on_update,
+            "files": list(self.files),
+            "commands": list(self.commands),
+            "pr": self.pr,
+            "error": self.error,
+            "targets": [t.as_json() for t in self.targets],
+        }
+
+
+# ── units from config ────────────────────────────────────────────────────────
+
+
+def _str_list(value: object, what: str) -> list[str]:
+    if value is None:
+        return []
+    if isinstance(value, str) or not isinstance(value, list):
+        raise KeyError(f"{what} must be a list of strings")
+    return [str(v) for v in value]
+
+
+def unit_for_group(group: dict, *, branch: str | None = None, title: str | None = None) -> Unit:
+    name = group.get("name")
+    if not name:
+        raise KeyError("a [[release_watch_group]] needs a name")
+    targets = _str_list(group.get("targets"), f"group {name!r}: targets")
+    if not targets:
+        raise KeyError(f"group {name!r}: targets must be a non-empty list")
+    on_waiting = group.get("on_waiting", DEFAULT_ON_WAITING)
+    if on_waiting not in ON_WAITING_CHOICES:
+        raise KeyError(f"group {name!r}: on_waiting must be one of {', '.join(ON_WAITING_CHOICES)}")
+    return Unit(
+        kind="group",
+        name=name,
+        targets=targets,
+        branch=branch or group.get("branch") or f"{DEFAULT_BRANCH_PREFIX}/{name}",
+        pr_title=title or group.get("pr_title", DEFAULT_GROUP_PR_TITLE),
+        labels=_str_list(group.get("labels", DEFAULT_LABELS), f"group {name!r}: labels"),
+        run=_str_list(group.get("run"), f"group {name!r}: run"),
+        on_waiting=on_waiting,
+        pr_body=group.get("pr_body", ""),
+        label_on_update=bool(group.get("label_on_update", True)),
+        marker=GROUP_MARKER_TEMPLATE.format(name=name),
+    )
+
+
+def unit_for_target(target: dict, *, branch: str | None = None, title: str | None = None) -> Unit:
+    name = target["name"]
+    return Unit(
+        kind="target",
+        name=name,
+        targets=[name],
+        branch=branch or f"{target.get('branch_prefix', DEFAULT_BRANCH_PREFIX)}/{name}",
+        pr_title=title or target.get("pr_title", DEFAULT_PR_TITLE),
+        labels=_str_list(target.get("labels", DEFAULT_LABELS), f"target {name!r}: labels"),
+        run=_str_list(target.get("run"), f"target {name!r}: run"),
+        on_waiting="wait",
+        pr_body=target.get("pr_body", ""),
+        label_on_update=bool(target.get("label_on_update", True)),
+        marker=MARKER_TEMPLATE.format(name=name),
+    )
+
+
+def alias_map(targets_by_name: dict[str, dict]) -> dict[str, str]:
+    """Every name a ``--pin`` may use -> the target it means."""
+    out: dict[str, str] = {}
+    for name, t in targets_by_name.items():
+        for alias in [name, *_str_list(t.get("aliases"), f"target {name!r}: aliases")]:
+            if out.get(alias, name) != name:
+                raise KeyError(f"alias {alias!r} names both {out[alias]!r} and {name!r}")
+            out[alias] = name
+    return out
+
+
+# ── the engine ───────────────────────────────────────────────────────────────
+
+
+def _default_run_cmd(cmd: str, cwd: str, env: dict[str, str]) -> tuple[int, str]:
+    proc = subprocess.run(
+        cmd,
+        shell=True,
+        cwd=cwd,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        check=False,
+    )
+    return proc.returncode, proc.stdout or ""
+
+
+def git_changed_files(repo_dir: str) -> set[str]:
+    """Modified, added, deleted and untracked (not ignored) paths, repo-relative."""
+    out = subprocess.run(
+        ["git", "-C", repo_dir, "status", "--porcelain=v1", "-z", "--untracked-files=all"],
+        check=True,
+        stdout=subprocess.PIPE,
+    ).stdout.decode("utf-8")
+    paths: set[str] = set()
+    entries = out.split("\0")
+    i = 0
+    while i < len(entries):
+        entry = entries[i]
+        i += 1
+        if len(entry) < 4:
+            continue
+        status, path = entry[:2], entry[3:]
+        paths.add(path)
+        if "R" in status or "C" in status:
+            i += 1  # -z puts a rename's source path in the next entry
+    return paths
+
+
+def git_restore(repo_dir: str, paths: Sequence[str]) -> None:
+    """Put ``paths`` back as HEAD has them; delete the ones HEAD does not have."""
+    for path in paths:
+        res = subprocess.run(
+            ["git", "-C", repo_dir, "checkout", "HEAD", "--", path],
+            check=False,
+            capture_output=True,
+        )
+        if res.returncode != 0:
+            pathlib.Path(repo_dir, path).unlink(missing_ok=True)
+
+
+def _tail(text: str) -> str:
+    return text if len(text) <= OUTPUT_TAIL_CHARS else "…" + text[-OUTPUT_TAIL_CHARS:]
+
+
+def find_release(client: GitHubClient, repo: str, version: str) -> Release | None:
+    """The release (or bare tag) of ``repo`` for ``version``, ``v``-prefixed or not."""
+    for tag in (f"v{version}", version):
+        rel = client.release_by_tag(repo, tag)
+        if rel is not None:
+            return rel
+    for tag in client.list_tags(repo):
+        if parse_version(tag) is not None and normalize_version(tag) == version:
+            return client.release_by_tag(repo, tag) or Release(tag)
+    return None
+
+
+class ReleaseWatchEngine:
+    def __init__(
+        self,
+        targets_by_name: dict[str, dict],
+        client: GitHubClient,
+        *,
+        upstream_client: GitHubClient | None = None,
+        availability: Availability | None = None,
+        repo_dir: str = ".",
+        base: str = "main",
+        mode: str = MODE_PUSH,
+        pins: dict[str, str] | None = None,
+        only: bool = False,
+        reader: Callable[[str], str] | None = None,
+        writer: Callable[[str, str], None] | None = None,
+        run_cmd: RunCmd | None = None,
+        changed_files: Callable[[str], set[str]] | None = None,
+        restore: Callable[[str, Sequence[str]], None] | None = None,
+        commit_fn: Callable[..., None] | None = None,
+        log: Log | None = None,
+        env: dict[str, str] | None = None,
+    ) -> None:
+        from .gitutils import commit_to_branch
+
+        self.targets = targets_by_name
+        self.client = client
+        self.upstream = upstream_client or client
+        self.availability = availability
+        self.repo_dir = repo_dir
+        self.base = base
+        self.mode = mode
+        aliases = alias_map(targets_by_name)
+        self.pins: dict[str, str] = {}
+        for given, version in (pins or {}).items():
+            if given not in aliases:
+                raise KeyError(
+                    f"--pin {given!r}: no [[release_watch]] target or alias by that name"
+                )
+            if aliases[given] in self.pins:
+                raise KeyError(f"--pin names {aliases[given]!r} twice")
+            self.pins[aliases[given]] = version
+        self.only = only
+        self.reader = reader or (lambda p: pathlib.Path(p).read_text(encoding="utf-8"))
+        self.writer = writer or (lambda p, text: pathlib.Path(p).write_text(text, encoding="utf-8"))
+        self.run_cmd = run_cmd or _default_run_cmd
+        self.changed_files = changed_files or git_changed_files
+        self.restore = restore or git_restore
+        self.commit_fn = commit_fn or commit_to_branch
+        self.log = log or print
+        self.env = dict(os.environ if env is None else env)
+        self._resolved: dict[str, TargetResult] = {}
+        self._resolving: list[str] = []
+
+    def _path(self, file: str) -> str:
+        return str(pathlib.PurePosixPath(self.repo_dir) / file)
+
+    # ── resolve ──────────────────────────────────────────────────────────────
+    def resolve(self, name: str) -> TargetResult:
+        if name in self._resolved:
+            return self._resolved[name]
+        if name in self._resolving:
+            cycle = " -> ".join([*self._resolving[self._resolving.index(name) :], name])
+            raise ResolveError(f"follows cycle: {cycle}")
+        target = self.targets.get(name)
+        if target is None:
+            raise ResolveError(f"no [[release_watch]] target named {name!r}")
+        result = TargetResult(
+            name=name,
+            display=target.get("display_name", name),
+            repo=target.get("repo"),
+            source=target.get("source", "github"),
+            follows=(target.get("follows") or {}).get("target"),
+        )
+        self._resolving.append(name)
+        try:
+            self._resolve_into(target, result)
+        except ResolveError as exc:
+            result.status = "error"
+            result.notes.append(str(exc))
+        except (KeyError, ValueError) as exc:
+            result.status = "error"
+            result.notes.append(f"config: {exc.args[0] if exc.args else exc}")
+        except (GitHubError, AvailabilityError) as exc:
+            result.status = "error"
+            result.notes.append(str(exc))
+        finally:
+            self._resolving.pop()
+        self._resolved[name] = result
+        self.log(
+            f"[{name}] {result.status}: {result.from_} -> {result.to}"
+            + (f" ({'; '.join(result.notes)})" if result.notes else "")
+        )
+        return result
+
+    def _resolve_into(self, target: dict, r: TargetResult) -> None:
+        if target.get("image") is not None:
+            raise ResolveError(
+                "image targets bump alone: they are not supported in groups, "
+                "--json, --pin or --no-commit runs"
+            )
+        if r.source not in SOURCE_CHOICES:
+            raise KeyError(f"source must be one of {', '.join(SOURCE_CHOICES)}")
+
+        # The current pin: every location must match, and the oldest counts.
+        pinned: list[str] = []
+        for file, pattern in target_locations(target):
+            found = find_all_pinned(self.reader(self._path(file)), pattern)
+            if not found:
+                raise ResolveError(f"pattern did not match anything in {file} (check the pattern)")
+            pinned.extend(normalize_version(v) for v in found)
+        r.from_ = oldest_version(pinned)
+
+        forced = self.pins.get(r.name)
+        if forced == "latest":
+            forced = None
+        r.forced = forced is not None
+        follows = target.get("follows")
+
+        if follows:
+            candidate = self._follow(target, follows, forced, r)
+        elif self.only and self.pins and not r.forced:
+            r.to = r.from_
+            r.notes.append("held: not named by --pin (--only)")
+            return
+        elif r.source == "conda":
+            candidate = self._from_conda(target, forced, r)
+        else:
+            candidate = self._from_github(target, forced, r)
+        if candidate is None:
+            return
+        r.to = candidate
+
+        if r.forced:
+            if candidate == r.from_:
+                r.notes.append("already pinned at the requested version")
+                return
+            if compare_versions(candidate, r.from_) < 0:
+                r.notes.append(f"downgrade from {r.from_}: named explicitly by --pin")
+        elif not is_newer(candidate, r.from_):
+            if compare_versions(candidate, r.from_) < 0:
+                r.notes.append(f"{candidate} is older than the pin; not downgrading")
+            return
+
+        if target.get("release_url"):
+            r.url = fill_template(target["release_url"], version=candidate, name=r.name)
+
+        waiting = self._gates(target, candidate)
+        if waiting:
+            r.status = "waiting"
+            r.notes.extend(waiting)
+            return
+        r.status = "ok"
+
+    def _from_github(self, target: dict, forced: str | None, r: TargetResult) -> str | None:
+        repo = target.get("repo")
+        if not repo:
+            raise KeyError('needs repo (or source = "conda")')
+        if forced is not None:
+            rel = find_release(self.upstream, repo, forced)
+            if rel is None:
+                raise ResolveError(f"{repo} has no release or tag {forced}")
+        else:
+            rel = self.upstream.latest_release(repo)
+            if rel is None:
+                tag = pick_latest_tag(self.upstream.list_tags(repo))
+                if tag is None:
+                    r.to = r.from_
+                    r.notes.append(f"no upstream release or semver tag on {repo}")
+                    return None
+                rel = Release(tag)
+        r.tag, r.url, r.date = rel.tag_name, rel.url, rel.date
+        return normalize_version(rel.tag_name)
+
+    def _conda_tables(self, target: dict) -> list[dict]:
+        conda = (target.get("available") or {}).get("conda")
+        if conda is None:
+            return []
+        tables = conda if isinstance(conda, list) else [conda]
+        for t in tables:
+            if not isinstance(t, dict) or not t.get("channel") or not t.get("package"):
+                raise KeyError("available.conda needs a channel and a package")
+        return tables
+
+    def _conda_versions(self, table: dict, package: str) -> dict[str, str | None]:
+        if self.availability is None:
+            raise ResolveError("no availability checker configured")
+        subdirs = tuple(table.get("subdirs") or DEFAULT_SUBDIRS)
+        token = self.env.get(table["token_env"], "") if table.get("token_env") else ""
+        return self.availability.conda_versions(table["channel"], package, subdirs, token)
+
+    @staticmethod
+    def _packages(table: dict) -> list[str]:
+        pkgs = table["package"]
+        return [pkgs] if isinstance(pkgs, str) else list(pkgs)
+
+    def _from_conda(self, target: dict, forced: str | None, r: TargetResult) -> str | None:
+        tables = self._conda_tables(target)
+        if not tables:
+            raise KeyError('source = "conda" needs an available.conda table')
+        table = tables[0]
+        package = self._packages(table)[0]
+        versions = self._conda_versions(table, package)
+        if forced is not None:
+            if forced not in versions:
+                raise ResolveError(f"{package} {forced} is not on {table['channel']}")
+            candidate = forced
+        else:
+            released = [v for v in versions if (p := parse_version(v)) is not None and not p[3]]
+            latest = pick_latest_tag(released)
+            if latest is None:
+                r.to = r.from_
+                r.notes.append(f"no {package} release on {table['channel']}")
+                return None
+            candidate = latest
+        r.date = versions.get(candidate)
+        if target.get("repo"):
+            # Release notes live with the source; a missing tag is only a note.
+            rel = find_release(self.upstream, target["repo"], candidate)
+            if rel is not None:
+                r.tag, r.url = rel.tag_name, rel.url
+                r.date = rel.date or r.date
+        return candidate
+
+    def _follow(
+        self, target: dict, follows: dict, forced: str | None, r: TargetResult
+    ) -> str | None:
+        for key in ("target", "file", "pattern"):
+            if not follows.get(key):
+                raise KeyError(f"follows needs target, file and pattern (missing {key})")
+        leader = self.resolve(follows["target"])
+        if leader.status == "error":
+            raise ResolveError(f"follows {leader.name}, which failed to resolve")
+        if not leader.repo:
+            raise KeyError(f"follows {leader.name}, which has no repo to read files from")
+        moving = leader.status == "ok"
+        version = leader.to if moving else leader.from_
+        assert version is not None
+        tag = leader.tag if moving and leader.tag else None
+        if tag is None:
+            rel = find_release(self.upstream, leader.repo, version)
+            if rel is None:
+                raise ResolveError(f"{leader.repo} has no release or tag {version}")
+            tag = rel.tag_name
+
+        text = self.upstream.read_file(leader.repo, follows["file"], tag)
+        if text is None:
+            raise ResolveError(f"{leader.repo}@{tag} has no {follows['file']}")
+        derived = find_pinned(text, follows["pattern"])
+        if derived is None:
+            raise ResolveError(
+                f"follows.pattern matched nothing in {leader.repo}@{tag}:{follows['file']}"
+            )
+        derived = normalize_version(derived)
+        r.notes.append(f"{leader.name} {version} ({follows['file']}) says {derived}")
+        candidate = forced if forced is not None else derived
+
+        rng = follows.get("range")
+        if rng:
+            if not rng.get("file") or not rng.get("pattern"):
+                raise KeyError("follows.range needs a file and a pattern")
+            rtext = self.upstream.read_file(leader.repo, rng["file"], tag)
+            spec = find_pinned(rtext, rng["pattern"]) if rtext is not None else None
+            if spec is None:
+                raise ResolveError(
+                    f"follows.range.pattern matched nothing in {leader.repo}@{tag}:{rng['file']}"
+                )
+            if not spec_satisfied(candidate, spec):
+                raise ResolveError(
+                    f"{candidate} is outside {leader.name} {version}'s own range {spec!r}"
+                )
+            r.notes.append(f"{candidate} is within {leader.name} {version}'s range {spec!r}")
+
+        if r.repo:
+            rel = find_release(self.upstream, r.repo, candidate)
+            if rel is not None:
+                r.tag, r.url, r.date = rel.tag_name, rel.url, rel.date
+            elif r.forced:
+                raise ResolveError(f"{r.repo} has no release or tag {candidate}")
+            else:
+                r.notes.append(f"{r.repo} has no release or tag {candidate}")
+        elif r.source == "conda" and r.forced:
+            table = self._conda_tables(target)[0]
+            if candidate not in self._conda_versions(table, self._packages(table)[0]):
+                raise ResolveError(f"{candidate} is not on {table['channel']}")
+        return candidate
+
+    def _gates(self, target: dict, version: str) -> list[str]:
+        """Why ``version`` cannot be pinned yet; empty when every gate passes."""
+        avail = target.get("available") or {}
+        waiting: list[str] = []
+        for table in self._conda_tables(target):
+            for package in self._packages(table):
+                if version not in self._conda_versions(table, package):
+                    waiting.append(f"{package} {version} is not on {table['channel']} yet")
+        image = avail.get("image")
+        if image:
+            spec = {"ref": image} if isinstance(image, str) else dict(image)
+            if not spec.get("ref"):
+                raise KeyError("available.image needs a ref")
+            if self.availability is None:
+                raise ResolveError("no availability checker configured")
+            tag = fill_template(spec.get("tag", "{version}"), version=version)
+            token = self.env.get(spec["token_env"], "") if spec.get("token_env") else ""
+            if not self.availability.image_exists(spec["ref"], tag, token):
+                waiting.append(f"{spec['ref']}:{tag} does not exist yet")
+        return waiting
+
+    # ── units ────────────────────────────────────────────────────────────────
+    def process(self, unit: Unit) -> UnitResult:
+        res = UnitResult(unit=unit, base=self.base)
+        try:
+            res.targets = [self.resolve(n) for n in unit.targets]
+        except ResolveError as exc:
+            res.status, res.error = "error", str(exc)
+            return res
+
+        failed = [t for t in res.targets if t.status == "error"]
+        if failed:
+            res.status = "error"
+            res.error = "; ".join(f"{t.name}: {t.notes[-1]}" for t in failed)
+            self.log(f"[{unit.name}] error: {res.error}")
+            return res
+
+        waiting = [t for t in res.targets if t.status == "waiting"]
+        moving = [t for t in res.targets if t.status == "ok"]
+        if waiting and unit.on_waiting == "wait":
+            for t in moving:
+                t.notes.append(
+                    "ready, but the group waits for " + ", ".join(w.name for w in waiting)
+                )
+            res.status = "waiting"
+            self.log(f"[{unit.name}] waiting for {', '.join(w.name for w in waiting)}")
+            return res
+        for t in waiting:
+            t.notes.append(f"held at {t.from_} until it is available")
+        if not moving:
+            res.status = "waiting" if waiting else "unchanged"
+            self.log(f"[{unit.name}] nothing to bump")
+            return res
+
+        res.title = self._title(unit, moving)
+        res.body = render_unit_body(unit, res.targets)
+        res.status = "changed"
+        rewritten = self._files_of(moving)
+        res.files = rewritten
+
+        if self.mode == MODE_DRY_RUN:
+            self.log(f"[{unit.name}] would bump on {unit.branch}: {res.title} (dry-run)")
+            return res
+
+        baseline = self.changed_files(self.repo_dir)
+        try:
+            self._rewrite(unit, moving)
+            self._run_commands(unit, res)
+        except ResolveError as exc:
+            res.status, res.error = "error", str(exc)
+            self.log(f"[{unit.name}] error: {res.error}")
+            if self.mode == MODE_PUSH:
+                # Leave nothing behind for the next unit's branch to pick up.
+                touched = set(rewritten) | (self.changed_files(self.repo_dir) - baseline)
+                self.restore(self.repo_dir, sorted(touched))
+            return res
+        extra = sorted(self.changed_files(self.repo_dir) - baseline - set(rewritten))
+        res.files = rewritten + extra
+
+        if self.mode == MODE_NO_COMMIT:
+            self.log(f"[{unit.name}] applied, not committed (--no-commit)")
+            return res
+        self._publish(res)
+        return res
+
+    @staticmethod
+    def _title(unit: Unit, moving: list[TargetResult]) -> str:
+        summary = ", ".join(f"{t.display} {t.to}" for t in moving)
+        version = moving[0].to if len(moving) == 1 else ""
+        return fill_template(unit.pr_title, name=unit.name, summary=summary, version=version or "")
+
+    def _files_of(self, moving: list[TargetResult]) -> list[str]:
+        files: list[str] = []
+        for t in moving:
+            for file, _ in target_locations(self.targets[t.name]):
+                if file not in files:
+                    files.append(file)
+        return files
+
+    def _rewrite(self, unit: Unit, moving: list[TargetResult]) -> None:
+        # Fresh reads, applied in turn: several targets may share a file.
+        texts: dict[str, str] = {}
+        for t in moving:
+            assert t.to is not None
+            for file, pattern in target_locations(self.targets[t.name]):
+                if file not in texts:
+                    texts[file] = self.reader(self._path(file))
+                texts[file], count = replace_pinned(texts[file], pattern, t.to)
+                if count == 0:
+                    raise ResolveError(f"{t.name}: pattern no longer matches in {file}")
+        for file, text in texts.items():
+            self.writer(self._path(file), text)
+        self.log(f"[{unit.name}] rewrote {', '.join(texts)}")
+
+    def _run_commands(self, unit: Unit, res: UnitResult) -> None:
+        if not unit.run:
+            return
+        env = dict(self.env)
+        for t in res.targets:
+            version = t.to if t.status == "ok" else t.from_
+            env[env_name("DEPUTY_VERSION", t.name)] = version or ""
+        with tempfile.TemporaryDirectory(prefix="deputy-run-") as tmp:
+            env["DEPUTY_TMPDIR"] = tmp
+            for cmd in unit.run:
+                self.log(f"[{unit.name}] $ {cmd}")
+                rc, output = self.run_cmd(cmd, self.repo_dir, env)
+                if output:
+                    self.log(output.rstrip("\n"))
+                res.commands.append({"cmd": cmd, "returncode": rc, "output": _tail(output)})
+                if rc != 0:
+                    raise ResolveError(
+                        f"command failed (exit {rc}): {cmd}\n{_tail(output).rstrip()}"
+                    )
+
+    def _publish(self, res: UnitResult) -> None:
+        unit = res.unit
+        try:
+            self.commit_fn(
+                self.repo_dir, unit.branch, list(res.files), res.title, base=self.base, push=True
+            )
+            res.pr = open_or_update_pr(
+                self.client,
+                branch=unit.branch,
+                base=self.base,
+                title=res.title,
+                body=res.body,
+                labels=unit.labels,
+                label_on_update=unit.label_on_update,
+            )
+        except (subprocess.CalledProcessError, GitHubError) as exc:
+            res.status, res.error = "error", f"publishing failed: {exc}"
+            self.log(f"[{unit.name}] {res.error}")
+            return
+        self.log(f"[{unit.name}] {res.pr['action']} PR #{res.pr['number']}")
+
+
+def open_or_update_pr(
+    client: GitHubClient,
+    *,
+    branch: str,
+    base: str,
+    title: str,
+    body: str,
+    labels: list[str],
+    label_on_update: bool = True,
+) -> dict[str, Any]:
+    """Open the PR from ``branch``, or update the open one; returns number/url/action."""
+    existing = client.find_open_pr(branch)
+    if existing is not None:
+        client.update_pull_request(existing.number, title=title, body=body)
+        number, url, action = existing.number, existing.url, "updated"
+    else:
+        pr = client.create_pull_request(head=branch, base=base, title=title, body=body)
+        number, url, action = pr.number, pr.url, "opened"
+    if labels and (action == "opened" or label_on_update):
+        client.add_labels(number, labels)
+    return {"number": number, "url": url or None, "action": action}
+
+
+# ── rendering ────────────────────────────────────────────────────────────────
+
+
+def _md_cell(text: str) -> str:
+    return text.replace("|", "\\|").replace("\n", " ")
+
+
+def render_unit_body(unit: Unit, targets: list[TargetResult]) -> str:
+    """The bump PR's body: a table of every target in the unit, then notes."""
+    lines = [unit.marker, ""]
+    lines += ["| Target | From | To | Release |", "| --- | --- | --- | --- |"]
+    for t in targets:
+        if t.status == "ok":
+            to = f"**{t.to}**"
+            release = f"[{t.tag or t.to}]({t.url})" if t.url else (t.tag or "")
+        elif t.status == "waiting":
+            to = f"{t.from_} (waiting for {t.to})"
+            release = ""
+        else:
+            to = "unchanged"
+            release = ""
+        lines.append(f"| `{t.name}` | {t.from_} | {to} | {release} |")
+    notes = [f"- `{t.name}`: {_md_cell(n)}" for t in targets for n in t.notes]
+    if notes:
+        lines += ["", *notes]
+    if unit.run:
+        lines += ["", "Checked before the commit with:", ""]
+        lines += [f"- `{cmd}`" for cmd in unit.run]
+    if unit.pr_body:
+        lines += ["", unit.pr_body.strip()]
+    lines += ["", "_Opened automatically by `deputy release-watch`._", ""]
+    return "\n".join(lines)
+
+
+def render_summary(report: dict[str, Any]) -> str:
+    """A Markdown rendering of a report, for a CI job summary."""
+    out = [f"## deputy release-watch ({report['mode']})", ""]
+    for u in report["units"]:
+        out.append(f"### {u['kind']} `{u['name']}`: {u['status']}")
+        out.append("")
+        if u.get("title"):
+            out.append(f"**{_md_cell(u['title'])}** on `{u['branch']}`")
+            out.append("")
+        if u.get("pr"):
+            pr = u["pr"]
+            out.append(
+                f"PR #{pr['number']} {pr['action']}" + (f": {pr['url']}" if pr["url"] else "")
+            )
+            out.append("")
+        out += ["| Target | From | To | Status | Notes |", "| --- | --- | --- | --- | --- |"]
+        for t in u["targets"]:
+            link = (
+                f"[{t['to']}]({t['url']})" if t.get("url") and t.get("to") else (t.get("to") or "")
+            )
+            notes = "<br>".join(_md_cell(n) for n in t["notes"])
+            out.append(f"| `{t['name']}` | {t['from'] or ''} | {link} | {t['status']} | {notes} |")
+        out.append("")
+        if u.get("error"):
+            first, _, rest = u["error"].partition("\n")
+            out.append(f"**Error:** {_md_cell(first)}")
+            if rest:
+                out += [
+                    "",
+                    "<details><summary>output</summary>",
+                    "",
+                    "```",
+                    rest,
+                    "```",
+                    "",
+                    "</details>",
+                ]
+            out.append("")
+    return "\n".join(out) + "\n"
+
+
+def make_report(mode: str, results: list[UnitResult]) -> dict[str, Any]:
+    return {"schema": SCHEMA, "mode": mode, "units": [r.as_json() for r in results]}
+
+
+def report_rc(report: dict[str, Any]) -> int:
+    return 1 if any(u["status"] == "error" for u in report["units"]) else 0
+
+
+# ── entry points ─────────────────────────────────────────────────────────────
+
+
+def run_units(units: list[Unit], engine: ReleaseWatchEngine) -> tuple[int, dict[str, Any]]:
+    """Process every unit; return (exit code, report)."""
+    results = [engine.process(u) for u in units]
+    report = make_report(engine.mode, results)
+    return report_rc(report), report
+
+
+def publish_report(
+    report: dict[str, Any],
+    client: GitHubClient,
+    *,
+    repo_dir: str = ".",
+    commit_fn: Callable[..., None] | None = None,
+    log: Log | None = None,
+) -> tuple[int, dict[str, Any]]:
+    """Commit, push and open/update the PR for each ``changed`` unit of ``report``.
+
+    ``report`` is what a ``--no-commit --json`` run printed; the files it lists
+    must already be in ``repo_dir`` as that run left them (copied over when the
+    two halves run on different machines). A unit that errored is refused, so a
+    failed re-lock never reaches a PR.
+    """
+    from .gitutils import commit_to_branch
+
+    if report.get("schema") != SCHEMA:
+        raise ValueError(f"not a {SCHEMA} report (schema={report.get('schema')!r})")
+    if report.get("mode") != MODE_NO_COMMIT:
+        raise ValueError(f"--publish takes a --no-commit report, got mode {report.get('mode')!r}")
+    commit_fn = commit_fn or commit_to_branch
+    log = log or print
+    units = []
+    for u in report["units"]:
+        u = dict(u)
+        units.append(u)
+        if u["status"] != "changed":
+            log(f"[{u['name']}] {u['status']}: nothing to publish")
+            continue
+        try:
+            commit_fn(
+                repo_dir, u["branch"], list(u["files"]), u["title"], base=u["base"], push=True
+            )
+            u["pr"] = open_or_update_pr(
+                client,
+                branch=u["branch"],
+                base=u["base"],
+                title=u["title"],
+                body=u["body"],
+                labels=list(u["labels"]),
+                label_on_update=bool(u.get("label_on_update", True)),
+            )
+        except (subprocess.CalledProcessError, GitHubError) as exc:
+            u["status"], u["error"] = "error", f"publishing failed: {exc}"
+            log(f"[{u['name']}] {u['error']}")
+            continue
+        log(f"[{u['name']}] {u['pr']['action']} PR #{u['pr']['number']}")
+    out = {"schema": SCHEMA, "mode": MODE_PUBLISH, "units": units}
+    return report_rc(out), out

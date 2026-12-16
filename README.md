@@ -317,10 +317,176 @@ nor push access.
 
 | Env | Default | Meaning |
 |---|---|---|
-| `GH_TOKEN` | — (required) | Token for the repo the PRs are opened on. |
+| `GH_TOKEN` | anonymous | Token for the repo the PRs are opened on (and the upstream lookups). |
 | `DEPUTY_API_URL` | `$GITHUB_API_URL`, else `https://api.github.com` | REST base of the forge hosting that repo. |
 | `DEPUTY_UPSTREAM_API_URL` | the PR client | REST base to look upstream releases up on, when that is another forge. |
 | `DEPUTY_UPSTREAM_TOKEN` | anonymous | Token for `DEPUTY_UPSTREAM_API_URL` (public read is enough). |
+
+#### Groups, follows, gates and commands
+
+Some pins only make sense together: an application, the runtime it was built
+against, and the plugins that load into it. Bumped one PR each, every PR is a
+combination nobody tested. A **group** bumps several targets (different
+upstreams) on one branch, in one commit, as one PR:
+
+```toml
+[[release_watch]]
+name = "app"
+repo = "owner/app"
+locations = [                                   # one version, several shapes
+  { file = "stack.toml", pattern = '(?m)^app_ref = "v([^"]+)"' },
+  { file = "env/pixi.toml", pattern = '(?m)^app = "==([^"]+)"' },
+]
+available = { conda = { channel = "conda-forge", package = "app" } }
+
+[[release_watch]]
+name = "runtime"
+repo = "owner/runtime"
+locations = [
+  { file = "stack.toml", pattern = '(?m)^runtime_image = "[^:]+:([^"]+)"' },
+  { file = "env/pixi.toml", pattern = '(?m)^runtime = "==([^"]+)"' },
+]
+# the version app's own release builds against, read from app at its release tag
+follows = { target = "app", file = "deploy/Dockerfile", pattern = 'RUNTIME_IMAGE=[^:]+:(\S+)',
+            range = { file = "pixi.toml", pattern = '(?m)^runtime = "([^"]+)"' } }
+available = { conda = { channel = "conda-forge", package = "runtime" },
+              image = "ghcr.io/owner/runtime-base" }
+
+[[release_watch]]
+name = "plugin"
+source = "conda"                                # newest version on the channel
+release_url = "https://github.com/owner/plugin/releases/tag/v{version}"
+aliases = ["plugin-ui"]
+locations = [
+  { file = "stack.toml", pattern = '(?m)^plugin = "([^"]+)"' },
+  { file = "stack.toml", pattern = 'package = "plugin-ui"\nversion = "([^"]+)"' },
+]
+available = { conda = { channel = "https://conda.example.com/main", package = ["plugin", "plugin-ui"] } }
+
+[[release_watch_group]]
+name = "stack"
+targets = ["app", "runtime", "plugin"]
+branch = "bump/stack"
+pr_title = "fix: {summary}"           # "fix: app 1.4.0, runtime 0.9.2, plugin 2.1.0"
+labels = ["release-auto"]
+label_on_update = false               # do not re-add a label someone changed
+run = [                               # after the rewrite, before the commit
+  "pixi lock --manifest-path env/pixi.toml",
+  "pixi run check-env",
+]
+```
+
+```sh
+deputy release-watch --group stack                    # resolve, rewrite, run, commit, PR
+deputy release-watch --all                            # every group + every ungrouped target
+```
+
+- **`locations`** gives each file its own pattern, for a version written in
+  several shapes. `file`/`files` + `pattern` remains the one-pattern spelling.
+  Every match counts: the oldest is the current pin, and all are rewritten.
+- **`follows`** derives a target's version from another target's release: the
+  file at the leader's release tag, read with the pattern (capture group 1).
+  When the leader is not moving, its *current* release is read instead, so the
+  follower is caught up if it drifted. An optional **`range`** is read the same
+  way and checked (`>=0.9,<0.10`, `0.9.*`, `~=0.9`, `|` = or); a version outside
+  it is an error. A follower never downgrades unless forced with `--pin`.
+- **`available`** gates a version on it being usable: `conda` (on the channel,
+  for every `package` listed; a channel URL or an anaconda.org name such as
+  `conda-forge`) and/or `image` (an OCI registry has `<ref>:<tag>`; tag from
+  `"{version}"` unless `image = { ref, tag = "v{version}" }`). Both read
+  anonymously; `token_env = "VAR"` in either table names an env var holding a
+  bearer token. A version that is released but not available yet makes the
+  target **waiting**: reported, not an error. In a group it is held at its
+  current version while the rest move (`on_waiting = "hold"`, the default), or
+  the whole group waits (`on_waiting = "wait"`).
+- **`source = "conda"`** takes the newest (non-prerelease) version on the
+  `available.conda` channel instead of a GitHub release -- for upstreams whose
+  releases the runner cannot read, or where "on the channel" is what released
+  means. `repo` is then optional and only used for the release link.
+- **`run`** (on a group, or an ungrouped target) runs each command with `sh` in
+  the checkout after the rewrite. A non-zero exit aborts the unit: nothing is
+  committed or pushed, deputy's rewrites and the commands' changes are put back,
+  and the command's output is in the report. Files the commands change (a lock
+  file) are committed with the rewrite. Each command sees
+  `DEPUTY_VERSION_<TARGET>` (the version the unit leaves each target at; name
+  upper-cased, non-alphanumerics as `_`) and `DEPUTY_TMPDIR` (a scratch directory
+  outside the checkout).
+
+A group is idempotent like a target: one open PR per `branch`, updated in place.
+Targets a group names are bumped through the group, not on their own, by `--all`;
+`--target <name>` still bumps one alone.
+
+#### Driving it from outside: --json, --pin, --no-commit, --publish
+
+A tool that shows a proposal to a person and only acts on their approval needs
+the same answer deputy would act on, and a way to ask for exactly that:
+
+```sh
+deputy release-watch --group stack --dry-run --json        # what would move, nothing written
+deputy release-watch --group stack --pin app=1.4.0 --only --dry-run --json
+deputy release-watch --group stack --no-commit --json > plan.json   # rewrite + run, no commit
+deputy release-watch --publish plan.json                   # commit, push, PR exactly that
+```
+
+- `--pin NAME=VERSION` (repeatable; a target name or one of its `aliases`)
+  forces an exact version. It is still validated: the release or tag must exist
+  upstream (or the version must be on the channel, for `source = "conda"`), a
+  follower's `range` applies, and the gates apply. `NAME=latest` means "not
+  forced". A forced version may be older than the pin.
+- `--only` (with `--pin`): targets not named stay where they are, except
+  followers, which follow their leader.
+- `--no-commit` rewrites and runs the `run` commands but commits nothing: a dry
+  run that proves the change (the re-lock solves, the checks pass).
+- `--publish REPORT` commits the files a `--no-commit --json` run listed, pushes
+  the branch and opens/updates the PR with the title, body and labels it
+  computed. Units that errored are refused. This splits the run across two
+  machines: resolve and re-lock where the channels are reachable, publish where
+  the push credentials are (copy the listed files across with the report).
+- `--summary PATH` appends a Markdown table of the report (e.g.
+  `$GITHUB_STEP_SUMMARY`). `--branch` / `--title` override a single unit's.
+
+Exit status: 1 when any unit errored, else 0 (waiting is not an error).
+
+#### `--json` report (schema `deputy.release-watch/1`)
+
+`--json` prints one JSON document on stdout; logs and command output go to
+stderr. Fields are only ever added within a schema version.
+
+```jsonc
+{
+  "schema": "deputy.release-watch/1",
+  "mode": "dry-run",              // dry-run | no-commit | push | publish
+  "units": [{
+    "kind": "group",              // group | target (an ungrouped target)
+    "name": "stack",
+    "status": "changed",          // changed | unchanged | waiting | error
+    "branch": "bump/stack",
+    "base": "main",
+    "title": "fix: app 1.4.0, runtime 0.9.2",   // "" unless changed
+    "body": "<!-- deputy-release-watch-group:stack -->\n…",  // the PR body
+    "labels": ["release-auto"],
+    "label_on_update": false,
+    "files": ["stack.toml", "env/pixi.toml", "env/pixi.lock"],  // dry-run: rewritten files only
+    "commands": [{"cmd": "pixi lock …", "returncode": 0, "output": "…tail"}],
+    "pr": null,                   // push/publish: {"number": 12, "url": "…", "action": "opened" | "updated"}
+    "error": null,                // why the unit failed (a failing command's output tail included)
+    "targets": [{
+      "name": "app",
+      "repo": "owner/app",        // null for a conda source without repo
+      "source": "github",         // github | conda
+      "from": "1.3.2",            // the pin now (oldest match)
+      "to": "1.4.0",              // the version considered (null if none was found)
+      "tag": "v1.4.0",            // upstream tag, when known
+      "url": "https://github.com/owner/app/releases/tag/v1.4.0",
+      "date": "2026-01-02T03:04:05Z",
+      "status": "ok",             // ok (moves) | waiting | not-newer | error
+      "forced": false,            // named by --pin
+      "follows": null,            // the leader's target name
+      "notes": ["…"]              // human-readable reasons: gates, holds, ranges, errors
+    }]
+  }]
+}
+```
 
 #### Forgejo / Gitea consumers
 
@@ -488,6 +654,35 @@ key there would be handed to semantic-release.
 | `pr_title` | no | `chore: bump {name} to {version}` | PR title; `{name}` / `{version}` templated. |
 | `branch_prefix` | no | `deputy/release-watch` | Head branch is `<branch_prefix>/<name>`. |
 | `labels` | no | `["dependencies"]` | Labels applied to the opened/updated PR. |
+| `locations` | no | — | `[{file, pattern}, …]`: per-file patterns, instead of `file`/`files` + `pattern`. |
+| `follows` | no | — | `{target, file, pattern, range = {file, pattern}}`: derive the version from another target's release (see above). |
+| `available` | no | — | `{conda = {channel, package (str or list), subdirs, token_env}, image = "<ref>" or {ref, tag, token_env}}`; `conda` may be a list of tables. |
+| `source` | no | `github` | `github` (latest Release, else semver tag of `repo`) or `conda` (newest version on `available.conda`). |
+| `release_url` | no | the release's page | Link template (`{version}`) for the report and PR body. |
+| `aliases` | no | `[]` | Other names `--pin` accepts for this target. |
+| `display_name` | no | `name` | How the target reads in a group's `{summary}`. |
+| `run` | no | `[]` | Commands run after the rewrite, before the commit (ungrouped target). |
+| `pr_body` | no | `""` | Text appended to the PR body. |
+| `label_on_update` | no | `true` | Re-apply `labels` when updating an open PR (they are always applied on open). |
+
+A target using `follows`, `available`, `run`, `locations`, `source` or `aliases`
+is bumped through the plan/apply engine; one using none of them keeps the
+original flow, unchanged. Image targets bump alone: they cannot be in a group or
+in a `--json` / `--pin` / `--no-commit` run.
+
+### `[[release_watch_group]]` schema
+
+| Field | Required | Default | Meaning |
+|---|---|---|---|
+| `name` | yes | — | Identifier; used in the default branch and the PR marker. |
+| `targets` | yes | — | `[[release_watch]]` names bumped together. |
+| `branch` | no | `deputy/release-watch/<name>` | Head branch of the group's PR. |
+| `pr_title` | no | `chore: bump {summary}` | `{summary}` = `"<display_name> <version>, …"` of the targets that move; `{name}`. |
+| `labels` | no | `["dependencies"]` | Labels for the PR. |
+| `label_on_update` | no | `true` | Re-apply `labels` when updating the open PR. |
+| `run` | no | `[]` | Commands run after the rewrite, before the commit; any failure aborts the group. |
+| `on_waiting` | no | `hold` | `hold`: a waiting target stays, the rest move. `wait`: nothing moves while any target waits. |
+| `pr_body` | no | `""` | Text appended to the PR body. |
 
 The upstream tag is normalised (a leading `v` is stripped) before it is spliced
 into the captured span, so a `v1.2.3` release lands as `1.2.3`. Put any literal
