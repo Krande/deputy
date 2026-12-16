@@ -1,6 +1,15 @@
 # CHANGELOG
 
 
+## v0.13.0 (2026-12-16)
+
+### Features
+
+- **release-watch**: Groups, follows, availability gates, run commands and --json
+  ([#25](https://github.com/Krande/deputy/pull/25),
+  [`aaaccda`](https://github.com/Krande/deputy/commit/aaaccda907e2efc516e91be8bbb5c4979a92fbe5))
+
+
 ## v0.12.0 (2026-12-03)
 
 ### Features
