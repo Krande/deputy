@@ -15,6 +15,9 @@ Usage (in a workflow, after installing deputy):
         --image-path spec.template.spec.containers.0.image
     deputy release-watch --all                    # open/update dep-bump PRs (from deputy.toml)
     deputy release-watch --target some-lib --dry-run   # compute + print, open nothing
+    deputy release-watch --group stack --dry-run --json   # one PR for several upstreams
+    deputy release-watch --group stack --pin lib=1.2.3 --only --no-commit --json > plan.json
+    deputy release-watch --publish plan.json            # commit/push/PR what plan.json says
 
 Env used:
     GITHUB_TOKEN        REST auth for comments/labels (pr-review)
@@ -40,20 +43,25 @@ Env used:
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import pathlib
 import subprocess
 import sys
 
 from .actions_io import is_push_event, read_event
+from .availability import HttpAvailability
 from .comment import MARKER
 from .config import (
     compose_image,
     fill_template,
+    find_release_watch_group,
     find_release_watch_target,
     find_target,
     gitops_targets,
+    grouped_target_names,
     load_config,
+    release_watch_groups,
     release_watch_targets,
     resolve_default_label,
     resolve_image_ref,
@@ -63,6 +71,18 @@ from .config import (
 from .flows import create_sshkey, gitops_update, pr_review, release_watch, tag_on_merge
 from .github import RestGitHubClient
 from .packages import release_packages
+from .release_watch import parse_pin_args
+from .release_watch_plan import (
+    MODE_DRY_RUN,
+    MODE_NO_COMMIT,
+    MODE_PUSH,
+    ReleaseWatchEngine,
+    publish_report,
+    render_summary,
+    run_units,
+    unit_for_group,
+    unit_for_target,
+)
 from .sshkey import DEFAULT_KEY_DIR, STATE_PATH, load_stored_email, save_stored_email
 
 
@@ -151,25 +171,72 @@ def cmd_gitops_update(args: argparse.Namespace) -> int:
     return _bump_one(args, cfg, target=None)
 
 
+# Target keys only the plan/apply engine understands. A target using any of them
+# is bumped through it even on a plain run; one using none keeps the original
+# one-target-one-PR flow, byte for byte.
+_ENGINE_TARGET_KEYS = ("follows", "available", "run", "locations", "source", "aliases")
+
+
+def _uses_engine(target: dict) -> bool:
+    return any(target.get(k) is not None for k in _ENGINE_TARGET_KEYS)
+
+
 def cmd_release_watch(args: argparse.Namespace) -> int:
-    if args.all and args.target:
-        _fail("use either --target or --all, not both")
+    if args.all and (args.target or args.group):
+        _fail("use either --all or --target/--group, not both")
+    if args.dry_run and args.no_commit:
+        _fail("use either --dry-run or --no-commit, not both")
+    if args.only and not args.pin:
+        _fail("--only needs at least one --pin")
 
     cfg = load_config(args.config)
+    log = (lambda msg: print(msg, file=sys.stderr)) if args.json else print
+
+    consumer_repo = os.environ.get("GITHUB_REPOSITORY", "")
+    client = RestGitHubClient(os.environ.get("GH_TOKEN", ""), consumer_repo, api=_consumer_api())
+
+    if args.publish:
+        if args.all or args.target or args.group or args.pin:
+            _fail("--publish takes the report alone, without a target selection or --pin")
+        report = json.loads(pathlib.Path(args.publish).read_text(encoding="utf-8"))
+        try:
+            rc, out = publish_report(report, client, repo_dir=args.repo_dir or ".", log=log)
+        except ValueError as exc:
+            _fail(str(exc))
+        return _emit(args, out, rc)
+
+    targets = release_watch_targets(cfg)
+    by_name = {t["name"]: t for t in targets}
+    grouped = grouped_target_names(cfg)
+    # An unknown --target/--group name raises KeyError, as it always has.
     if args.all:
-        targets = release_watch_targets(cfg)
+        groups = release_watch_groups(cfg)
         if not targets:
             _fail("--all given but deputy.toml declares no [[release_watch]] targets")
-    elif args.target:
-        targets = [find_release_watch_target(cfg, name) for name in args.target]
+        singles = [t for t in targets if t["name"] not in grouped]
+    elif args.target or args.group:
+        groups = [find_release_watch_group(cfg, name) for name in args.group]
+        singles = [find_release_watch_target(cfg, name) for name in args.target]
     else:
-        _fail("release-watch needs --all or --target")
+        _fail("release-watch needs --all, --target, --group or --publish")
+    for g in groups:
+        for name in g.get("targets", []):
+            if name not in by_name:
+                _fail(f"group {g.get('name')!r} names unknown target {name!r}")
+    try:
+        pins = parse_pin_args(args.pin)
+    except ValueError as exc:
+        _fail(str(exc))
 
-    # The upstream release lookup is read-only but still goes through the client;
-    # dry-run just skips the write/commit/PR side. GITHUB_REPOSITORY is only used
-    # when actually opening a PR, so it may be absent for a local dry-run.
-    consumer_repo = os.environ.get("GITHUB_REPOSITORY", "")
-    client = RestGitHubClient(os.environ["GH_TOKEN"], consumer_repo, api=_consumer_api())
+    engine_flags = args.json or args.pin or args.no_commit or args.summary
+    if engine_flags:
+        legacy, engine_singles = [], singles
+    else:
+        legacy = [t for t in singles if not _uses_engine(t)]
+        engine_singles = [t for t in singles if _uses_engine(t)]
+
+    if (args.branch or args.title) and len(groups) + len(engine_singles) != 1:
+        _fail("--branch/--title apply to a single group or target run")
 
     # Upstream releases may live on another forge than the consumer repo (PRs on
     # Forgejo, releases on GitHub). Only then is a second client needed; otherwise
@@ -180,14 +247,53 @@ def cmd_release_watch(args: argparse.Namespace) -> int:
         upstream_token = os.environ.get("DEPUTY_UPSTREAM_TOKEN", "")
         upstream_client = RestGitHubClient(upstream_token, consumer_repo, api=upstream_api)
 
-    return release_watch(
-        targets,
-        client,
-        repo_dir=args.repo_dir or ".",
-        base=args.base,
-        dry_run=args.dry_run,
-        upstream_client=upstream_client,
-    )
+    rc = 0
+    if legacy:
+        rc |= release_watch(
+            legacy,
+            client,
+            repo_dir=args.repo_dir or ".",
+            base=args.base,
+            dry_run=args.dry_run,
+            upstream_client=upstream_client,
+        )
+    if not (groups or engine_singles):
+        return rc
+
+    try:
+        units = [unit_for_group(g, branch=args.branch, title=args.title) for g in groups]
+        units += [unit_for_target(t, branch=args.branch, title=args.title) for t in engine_singles]
+        engine = ReleaseWatchEngine(
+            by_name,
+            client,
+            upstream_client=upstream_client,
+            availability=HttpAvailability(),
+            repo_dir=args.repo_dir or ".",
+            base=args.base,
+            mode=MODE_DRY_RUN if args.dry_run else MODE_NO_COMMIT if args.no_commit else MODE_PUSH,
+            pins=pins,
+            only=args.only,
+            log=log,
+        )
+    except (KeyError, ValueError) as exc:
+        _fail(exc.args[0] if exc.args else str(exc))
+    selected = {n for u in units for n in u.targets}
+    for name in engine.pins:
+        if name not in selected:
+            _fail(f"--pin {name!r}: that target is not part of this run")
+
+    unit_rc, report = run_units(units, engine)
+    return _emit(args, report, rc | unit_rc)
+
+
+def _emit(args: argparse.Namespace, report: dict, rc: int) -> int:
+    """Print the JSON report (stdout) and/or append the Markdown summary."""
+    if args.json:
+        print(json.dumps(report, indent=2))
+    if args.summary:
+        with open(args.summary, "a", encoding="utf-8") as fh:
+            fh.write(render_summary(report))
+    return rc
 
 
 def _consumer_api() -> str:
@@ -309,6 +415,50 @@ def main(argv: list[str] | None = None) -> int:
     )
     rw.add_argument("--base", default="main", help="base branch for the bump PRs (default: main)")
     rw.add_argument("--repo-dir", default=None, help="path to the checked-out consumer repo")
+    rw.add_argument(
+        "--group",
+        action="append",
+        default=[],
+        help="deputy.toml [[release_watch_group]] name (repeatable): its targets in one PR",
+    )
+    rw.add_argument(
+        "--pin",
+        action="append",
+        default=[],
+        metavar="NAME=VERSION",
+        help="force a target (or alias) to an exact version; still validated (repeatable)",
+    )
+    rw.add_argument(
+        "--only",
+        action="store_true",
+        help="with --pin: targets not named stay where they are (followers still follow)",
+    )
+    rw.add_argument(
+        "--no-commit",
+        action="store_true",
+        help="rewrite the pins and run the run commands, but commit, push and open nothing",
+    )
+    rw.add_argument(
+        "--json",
+        action="store_true",
+        help="print the machine-readable report on stdout (logs go to stderr)",
+    )
+    rw.add_argument(
+        "--summary",
+        default=None,
+        metavar="PATH",
+        help="append a Markdown report to PATH (e.g. $GITHUB_STEP_SUMMARY)",
+    )
+    rw.add_argument(
+        "--publish",
+        default=None,
+        metavar="REPORT",
+        help="commit, push and open the PRs a --no-commit --json run reported",
+    )
+    rw.add_argument("--branch", default=None, help="override the head branch (one group/target)")
+    rw.add_argument(
+        "--title", default=None, help="override the PR title template (one group/target)"
+    )
 
     sk = sub.add_parser(
         "sshkey",

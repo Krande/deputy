@@ -224,3 +224,19 @@ def fill_template(text: str, **values: str) -> str:
     for key, val in values.items():
         text = text.replace("{" + key + "}", val)
     return text
+
+
+def release_watch_groups(cfg: dict) -> list[dict]:
+    return list(cfg.get("release_watch_group", []))
+
+
+def find_release_watch_group(cfg: dict, name: str) -> dict:
+    for g in release_watch_groups(cfg):
+        if g.get("name") == name:
+            return g
+    raise KeyError(f"no [[release_watch_group]] named {name!r} in deputy.toml")
+
+
+def grouped_target_names(cfg: dict) -> set[str]:
+    """Names of the [[release_watch]] targets some group bumps."""
+    return {name for g in release_watch_groups(cfg) for name in g.get("targets", [])}

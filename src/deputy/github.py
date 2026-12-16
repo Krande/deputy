@@ -6,6 +6,7 @@ logic is written against the protocol and is fully unit-testable.
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import json
 import urllib.error
@@ -24,6 +25,10 @@ class Comment:
 @dataclass
 class Release:
     tag_name: str
+    # Where a person reads the release, and when it was published (ISO 8601).
+    # Optional: a bare tag has neither, and release-watch reports them as null.
+    url: str | None = None
+    date: str | None = None
 
 
 @dataclass
@@ -32,6 +37,7 @@ class PullRequest:
     head: str
     title: str
     body: str
+    url: str = ""
 
 
 class GitHubError(RuntimeError):
@@ -68,6 +74,9 @@ class GitHubClient(Protocol):
         self, *, head: str, base: str, title: str, body: str
     ) -> PullRequest: ...
     def update_pull_request(self, number: int, *, title: str, body: str) -> None: ...
+    # release-watch: a specific upstream release, and a file at an upstream ref.
+    def release_by_tag(self, repo: str, tag: str) -> Release | None: ...
+    def read_file(self, repo: str, path: str, ref: str) -> str | None: ...
     # [[release.packages]]: which files a PR touches, and a Release per package tag.
     def list_pr_files(self, number: int) -> list[str]: ...
     def create_release(self, tag: str, name: str, body: str) -> None: ...
@@ -218,7 +227,56 @@ class RestGitHubClient:
             if exc.status == 404:  # no releases published yet
                 return None
             raise
-        return Release(res["tag_name"]) if res else None
+        return _release(res)
+
+    def release_by_tag(self, repo: str, tag: str) -> Release | None:
+        """The release of ``repo`` for ``tag``; a tag without a release still counts.
+
+        ``None`` only when the tag does not exist at all. A tag that was pushed but
+        never published as a Release is a real version all the same, so it comes
+        back as a ``Release`` without a url or date rather than as ``None``.
+        """
+        try:
+            res = self._request("GET", f"/releases/tags/{urllib.parse.quote(tag)}", repo=repo)
+        except GitHubError as exc:
+            if exc.status != 404:
+                raise
+        else:
+            if res:
+                return _release(res)
+        if tag in self.list_tags(repo):
+            return Release(tag)
+        return None
+
+    def read_file(self, repo: str, path: str, ref: str) -> str | None:
+        """Text of ``path`` in ``repo`` at ``ref`` (a tag, branch or sha), or None.
+
+        Uses the contents API, which GitHub and Forgejo/Gitea both serve, and
+        decodes its base64 body. GitHub leaves ``content`` empty above 1 MB; the
+        ``download_url`` it returns then serves the raw bytes.
+        """
+        quoted = urllib.parse.quote(path)
+        try:
+            res = self._request(
+                "GET", f"/contents/{quoted}?ref={urllib.parse.quote(ref)}", repo=repo
+            )
+        except GitHubError as exc:
+            if exc.status == 404:
+                return None
+            raise
+        if not isinstance(res, dict):
+            return None  # a directory listing, not a file
+        content = res.get("content") or ""
+        if content:
+            return base64.b64decode(content).decode("utf-8")
+        url = res.get("download_url")
+        if not url:
+            return None
+        req = urllib.request.Request(url)
+        if self._token:
+            req.add_header("Authorization", f"Bearer {self._token}")
+        with urllib.request.urlopen(req) as resp:
+            return resp.read().decode("utf-8")
 
     def list_tags(self, repo: str) -> list[str]:
         """All tag names of ``repo`` (paginated), newest-API-order preserved."""
@@ -261,17 +319,29 @@ class RestGitHubClient:
                     continue
                 if head_repo and head_repo.lower() != self._repo.lower():
                     continue
-                return PullRequest(pr["number"], head, pr.get("title") or "", pr.get("body") or "")
+                return PullRequest(
+                    pr["number"],
+                    head,
+                    pr.get("title") or "",
+                    pr.get("body") or "",
+                    pr.get("html_url") or "",
+                )
             page += 1
 
     def create_pull_request(self, *, head: str, base: str, title: str, body: str) -> PullRequest:
         res = self._request(
             "POST", "/pulls", {"title": title, "head": head, "base": base, "body": body}
         )
-        return PullRequest(res["number"], head, title, body)
+        return PullRequest(res["number"], head, title, body, res.get("html_url") or "")
 
     def update_pull_request(self, number: int, *, title: str, body: str) -> None:
         self._request("PATCH", f"/pulls/{number}", {"title": title, "body": body})
+
+
+def _release(res: dict | None) -> Release | None:
+    if not res:
+        return None
+    return Release(res["tag_name"], url=res.get("html_url"), date=res.get("published_at") or None)
 
 
 def upsert_sticky_comment(client: GitHubClient, issue: int, marker: str, body: str) -> int:
