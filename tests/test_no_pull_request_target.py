@@ -10,14 +10,18 @@ workflow templates moved:
   and do nothing (the release-loop guard).
 """
 
+import json
+
 import pytest
 
+from deputy import cli
 from deputy.actions_io import (
     append_step_summary,
     is_fork_pull_request,
     is_push_event,
     parse_pull_request,
     parse_push,
+    secrets_withheld_from,
 )
 from deputy.comment import MARKER
 from deputy.flows import is_release_commit, merged_pr_for_push, pr_review, tag_on_merge
@@ -256,6 +260,48 @@ def test_a_fork_pr_is_recognised():
     same["pull_request"]["head"]["repo"]["full_name"] = "O/R"
     assert not is_fork_pull_request(same)
     assert not is_fork_pull_request(pr_event())  # no repo info: not claimed
+
+
+def test_secrets_are_withheld_from_dependabot_and_fork_runs():
+    def withheld(event, event_name="pull_request", actor="someone"):
+        return secrets_withheld_from(event, event_name=event_name, actor=actor)
+
+    assert withheld(pr_event(), actor="dependabot[bot]") == "Dependabot"
+    assert withheld(_fork_event()) == "fork PR"
+    assert withheld(pr_event()) == ""
+    # pull_request_target runs get the secrets, so there a missing key is missing.
+    assert withheld(pr_event(), "pull_request_target", "dependabot[bot]") == ""
+    assert withheld(_fork_event(), "pull_request_target") == ""
+
+
+def test_the_cli_reports_a_dependabot_run_as_not_checked(monkeypatch, tmp_path):
+    event_file = tmp_path / "event.json"
+    event_file.write_text(json.dumps(pr_event(title="chore: bump")), encoding="utf-8")
+    for name, value in {
+        "GITHUB_TOKEN": "t",
+        "GITHUB_REPOSITORY": "o/r",
+        "GITHUB_EVENT_PATH": str(event_file),
+        "GITHUB_EVENT_NAME": "pull_request",
+        "GITHUB_ACTOR": "dependabot[bot]",
+        "HAS_SOURCE_KEY": "false",
+    }.items():
+        monkeypatch.setenv(name, value)
+    client = FakeGitHubClient()
+    client.labels[7] = ["release-skip"]
+    monkeypatch.setattr(cli, "RestGitHubClient", lambda *a: client)
+    monkeypatch.setattr(
+        cli,
+        "pr_review",
+        lambda *a, **kw: pr_review(
+            *a,
+            **kw,
+            version_line_fn=lambda d: " * v",
+            seed_fn=lambda t: None,
+            set_output_fn=OutputRecorder(),
+        ),
+    )
+    assert cli.main(["pr-review"]) == 0
+    assert "SOURCE_KEY secret not checked" in client.comments[0].body
 
 
 def test_append_step_summary(tmp_path):

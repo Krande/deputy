@@ -31,6 +31,9 @@ class PrChecks:
     title_ok: bool
     label_ok: bool  # exactly one release-* label
     has_source_key: bool
+    # Whose runs GitHub withholds secrets from, when this is one of them
+    # (actions_io.secrets_withheld_from). has_source_key=False then means "unknown".
+    secrets_withheld_from: str = ""
 
     @property
     def ok(self) -> bool:

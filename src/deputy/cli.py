@@ -32,6 +32,8 @@ Env used:
     GITHUB_API_URL      REST base (provided by Actions; Forgejo points it at /api/v1)
     GITHUB_REPOSITORY   "owner/repo" (provided by Actions)
     GITHUB_EVENT_PATH   event payload JSON (provided by Actions)
+    GITHUB_EVENT_NAME, GITHUB_ACTOR  tell a run GitHub withholds secrets from
+                        (Dependabot, fork PR) from a repo without SOURCE_KEY
     HAS_SOURCE_KEY      "true"/"false" — informational SOURCE_KEY presence (pr-review)
     DEPUTY_TOML         path to deputy.toml (default: ./deputy.toml)
     DEPUTY_MARKER       override the sticky-comment marker
@@ -49,7 +51,7 @@ import pathlib
 import subprocess
 import sys
 
-from .actions_io import is_push_event, read_event
+from .actions_io import is_push_event, read_event, secrets_withheld_from
 from .availability import HttpAvailability
 from .comment import MARKER
 from .config import (
@@ -103,10 +105,12 @@ def _marker(cfg: dict) -> str:
 def cmd_pr_review(args: argparse.Namespace) -> int:
     cfg = load_config(args.config)
     client = RestGitHubClient(os.environ["GITHUB_TOKEN"], os.environ["GITHUB_REPOSITORY"])
+    event = read_event()
     return pr_review(
-        read_event(),
+        event,
         client,
         has_source_key=os.environ.get("HAS_SOURCE_KEY") == "true",
+        secrets_withheld_from=secrets_withheld_from(event),
         marker=_marker(cfg),
         config_file=_release_config_path(cfg),
         default_label=resolve_default_label(cfg),
