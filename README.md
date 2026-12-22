@@ -141,6 +141,11 @@ job, and the review is written to the job summary instead of a comment. A
 label-less fork PR is judged as if it carried the default label — the same
 default `tag-on-merge` applies when it merges.
 
+GitHub does not pass Actions secrets to fork PR or Dependabot runs either, so
+`has-source-key` is `false` there even when the repo has the key. deputy then says
+`SOURCE_KEY` was not checked rather than not set. The release is unaffected:
+`tag-on-merge` runs on the push to main, not in the PR's run.
+
 **tag-on-merge on `push`.** deputy looks the pushed commit's PR up
 (`GET /repos/{owner}/{repo}/commits/{sha}/pulls`) and takes the merged PR whose
 `merge_commit_sha` is that commit — squash, merge and rebase merges all report

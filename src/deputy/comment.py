@@ -18,6 +18,15 @@ def render_body(checks: PrChecks, version_line: str, note: str | None = None) ->
     superseded default label. Label edits made by a bot should be readable from
     the PR, not inferred from the label list changing under you.
     """
+    if checks.has_source_key:
+        source_key_line = " * ✅ SOURCE_KEY secret is set"
+    elif checks.secrets_withheld_from:
+        source_key_line = (
+            " * ℹ️ SOURCE_KEY secret not checked (GitHub does not pass Actions secrets "
+            f"to {checks.secrets_withheld_from} runs)"
+        )
+    else:
+        source_key_line = " * ℹ️ SOURCE_KEY secret not set (only needed for automated release)"
     lines = [
         " * ✅ PR title is ok"
         if checks.title_ok
@@ -25,9 +34,7 @@ def render_body(checks: PrChecks, version_line: str, note: str | None = None) ->
         " * ✅ Exactly one release label"
         if checks.label_ok
         else " * ❌ Use exactly one release-* label (skip/auto/patch/minor/major)",
-        " * ✅ SOURCE_KEY secret is set"
-        if checks.has_source_key
-        else " * ℹ️ SOURCE_KEY secret not set (only needed for automated release)",
+        source_key_line,
         version_line,
     ]
     if note:

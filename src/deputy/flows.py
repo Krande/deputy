@@ -90,6 +90,7 @@ def pr_review(
     client: GitHubClient,
     *,
     has_source_key: bool,
+    secrets_withheld_from: str = "",
     marker: str = MARKER,
     config_file: str = "pyproject.toml",
     default_label: str = DEFAULT_LABEL,
@@ -112,6 +113,9 @@ def pr_review(
 
     With ``packages`` (``[[release.packages]]``) the version bullet becomes one line
     per package the PR's files touch, each with the version and tag it would get.
+
+    ``secrets_withheld_from`` names whose runs GitHub withholds secrets from when
+    this is one of them; a missing SOURCE_KEY is then reported as not checked.
 
     ``default_label`` is the release-* label applied when the PR carries none —
     the repo's configured default (``[pr_review].default_label``), falling back
@@ -181,6 +185,7 @@ def pr_review(
         title_ok=title_ok(pr.title),
         label_ok=not decision.multiple,
         has_source_key=has_source_key,
+        secrets_withheld_from=secrets_withheld_from,
     )
 
     seed_fn(pr.title)

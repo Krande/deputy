@@ -67,6 +67,29 @@ def is_fork_pull_request(event: dict) -> bool:
     return bool(head_repo and base_repo and head_repo.lower() != base_repo.lower())
 
 
+def secrets_withheld_from(
+    event: dict, *, event_name: str | None = None, actor: str | None = None
+) -> str:
+    """Who GitHub is withholding the repo's Actions secrets from in this run, or "".
+
+    Under ``pull_request`` a fork PR gets no secrets, and a run Dependabot started
+    reads the separate Dependabot secret store, so there ``secrets.X != ''`` is
+    false whether or not X is set. ``pull_request_target`` runs do get secrets.
+
+    The actor is ``GITHUB_ACTOR``, not the PR's author: it is what GitHub goes by,
+    and a re-run keeps the original one.
+    """
+    if event_name is None:
+        event_name = os.environ.get("GITHUB_EVENT_NAME", "")
+    if actor is None:
+        actor = os.environ.get("GITHUB_ACTOR", "")
+    if event_name != "pull_request":
+        return ""
+    if actor == "dependabot[bot]":
+        return "Dependabot"
+    return "fork PR" if is_fork_pull_request(event) else ""
+
+
 @dataclass
 class PushEvent:
     """The parts of a ``push`` payload tag-on-merge needs."""
