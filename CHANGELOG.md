@@ -1,6 +1,15 @@
 # CHANGELOG
 
 
+## v0.13.1 (2026-12-22)
+
+### Bug Fixes
+
+- **pr-review**: Do not report SOURCE_KEY as missing when GitHub withholds secrets
+  ([#26](https://github.com/Krande/deputy/pull/26),
+  [`74aa4ea`](https://github.com/Krande/deputy/commit/74aa4ea758ea3200d36dbd1f31241c5f1edeb188))
+
+
 ## v0.13.0 (2026-12-16)
 
 ### Features
