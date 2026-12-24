@@ -29,11 +29,13 @@ def title_ok(title: str) -> bool:
 @dataclass(frozen=True)
 class PrChecks:
     title_ok: bool
-    label_ok: bool  # exactly one release-* label
+    label_ok: bool  # exactly one release-* label, and none deputy does not know
     has_source_key: bool
     # Whose runs GitHub withholds secrets from, when this is one of them
     # (actions_io.secrets_withheld_from). has_source_key=False then means "unknown".
     secrets_withheld_from: str = ""
+    # release-* labels on the PR that deputy does not know; label_ok is False then.
+    unknown_labels: tuple[str, ...] = ()
 
     @property
     def ok(self) -> bool:

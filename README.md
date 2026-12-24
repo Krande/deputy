@@ -111,6 +111,7 @@ permissions:
 concurrency:
   group: release-main
   cancel-in-progress: false
+  queue: max                        # keep every pending run, not only the newest
 
 jobs:
   tag:
@@ -146,12 +147,46 @@ GitHub does not pass Actions secrets to fork PR or Dependabot runs either, so
 `SOURCE_KEY` was not checked rather than not set. The release is unaffected:
 `tag-on-merge` runs on the push to main, not in the PR's run.
 
+The next version in the comment is a preview: deputy commits the PR title in the
+job's checkout and asks semantic-release. If that commit fails, the comment says the
+next version could not be determined; the checks and the job's result are unaffected.
+
 **tag-on-merge on `push`.** deputy looks the pushed commit's PR up
 (`GET /repos/{owner}/{repo}/commits/{sha}/pulls`) and takes the merged PR whose
 `merge_commit_sha` is that commit — squash, merge and rebase merges all report
 the commit that landed. It then reads that PR's live labels and releases exactly
 as before. A push no merged PR produced — a direct push, a bot commit — releases
-nothing and exits 0 with a log line saying so.
+nothing and exits 0 with a `::notice::` saying so.
+
+**A green run that released nothing says why.** When a merge asked for a release
+and none was cut, `tag-on-merge` still exits 0, and adds a `::warning::` annotation
+and a job summary line with the reason:
+
+- under `release-auto`, the PR title asks for a release (`fix: …`) but no commit
+  since the last release does, typically because the squash commit's subject was
+  edited and differs from the title;
+- the checked-out branch matches no `[release].branches` entry, also with a forced
+  level;
+- the PR merged with more than one explicit `release-*` label;
+- the event carries no pull request at all (a `workflow_dispatch` run, say).
+
+Whether a release was made is read from the repository's tags before and after the
+run. A `chore:` PR under `release-auto`, and a queued run whose commit an earlier run
+already released, are normal and not warned about. With `[[release.packages]]` only
+the last two reasons apply. If the check itself fails, that is logged and the
+release's result stands.
+
+**Re-running a release job finishes it.** A run can fail after its tag was pushed,
+say while creating the GitHub Release. On a re-run (`GITHUB_RUN_ATTEMPT` above 1)
+deputy first looks for release tags that already contain the merge commit, by the
+repository's `tag_format` or each package's own. If there is one, nothing is bumped
+again, whatever the label says: deputy prints the earliest such tag and creates its
+GitHub Release if that is missing, with the PR as its notes. Packages the earlier
+attempt did not get to are released as usual. If GitHub cannot say whether the
+Release exists, the job fails before anything else is bumped. The old
+`pull_request_target` workflow without packages has no API access here, so there
+deputy only warns that the Release may be missing. A first attempt never does any
+of this.
 
 **The release loop.** semantic-release pushes its version commit to main with the
 deploy key, and a deploy-key push *does* start push workflows, so `tag-on-merge`
@@ -162,6 +197,14 @@ not match `branches: [main]`, so they never start it. Keep the fixed
 `release-main` concurrency group with `cancel-in-progress: false`, and check out
 the branch rather than the pushed sha: a queued run then starts from main's tip,
 on top of the previous run's release commit, and its own push fast-forwards.
+
+**Merges in quick succession.** Keep `queue: max` in that concurrency group too.
+By default GitHub holds only *one* pending run per group, and a newer one cancels
+it: with three quick merges the second run is cancelled and its PR's release label
+is never read. `queue: max` keeps up to 100 pending runs (any beyond that are
+cancelled); it cannot be combined with `cancel-in-progress: true`. **A workflow
+copied from an earlier version of this template lacks the line: add `queue: max`
+to it.** Upgrading deputy does not change your workflow file.
 
 ### Install it as a global CLI
 
@@ -195,7 +238,7 @@ uv tool update-shell          # one-time: add uv's tool dir to PATH, then reopen
 
 | Command | What it does |
 |---|---|
-| `deputy pr-review` | Check a PR (conventional title + exactly one `release-*` label), compute the next version for information, post/update one sticky comment, set the `review_ok` output, exit non-zero if a check fails. |
+| `deputy pr-review` | Check a PR (conventional title + exactly one known `release-*` label), compute the next version for information, post/update one sticky comment, set the `review_ok` output, exit non-zero if a check fails. |
 | `deputy tag-on-merge` | On a push to main, find the merged PR that produced it (or read a legacy `pull_request_target` payload), then run [python-semantic-release](https://python-semantic-release.readthedocs.io/) per the release label to bump the version, tag `vX.Y.Z`, push it, and cut a GitHub Release. |
 | `deputy gitops-update` | Bump a container image reference in a gitops YAML file (comment-preserving, matching a k8s `kind`) and commit + push. |
 | `deputy release-watch` | On a schedule, check watched upstream repos for a newer release/tag than the version pinned in this repo, and open (or update) a PR bumping the pin. |
@@ -270,6 +313,13 @@ run that finds a still-newer release updates the same PR instead of opening a
 duplicate. Up-to-date targets are no-ops. A pattern that matches nothing fails
 loud (non-zero exit) rather than silently doing nothing.
 
+**One failing target does not stop the others.** An API error, a latest tag that is
+no version (`nightly`), a missing file or a failed git command is printed with the
+target's name, the remaining targets and groups still run, and the exit status is 1.
+Files the failed target had already rewritten are put back, so its changes cannot
+end up in the next target's PR. A mistake in `deputy.toml` itself (a missing or
+contradictory key) still ends the run.
+
 **One pin in several files.** Where the same pattern has to be bumped across
 more than one file, give the target a `files` list instead of `file`: all of
 them are rewritten, committed and opened as **one** PR, so pins that must move
@@ -326,6 +376,9 @@ nor push access.
 | `DEPUTY_API_URL` | `$GITHUB_API_URL`, else `https://api.github.com` | REST base of the forge hosting that repo. |
 | `DEPUTY_UPSTREAM_API_URL` | the PR client | REST base to look upstream releases up on, when that is another forge. |
 | `DEPUTY_UPSTREAM_TOKEN` | anonymous | Token for `DEPUTY_UPSTREAM_API_URL` (public read is enough). |
+
+A token is dropped when the server redirects to another scheme, host or port, so a
+storage host an API links to never receives it.
 
 #### Groups, follows, gates and commands
 
@@ -409,10 +462,10 @@ deputy release-watch --all                            # every group + every ungr
   releases the runner cannot read, or where "on the channel" is what released
   means. `repo` is then optional and only used for the release link.
 - **`run`** (on a group, or an ungrouped target) runs each command with `sh` in
-  the checkout after the rewrite. A non-zero exit aborts the unit: nothing is
-  committed or pushed, deputy's rewrites and the commands' changes are put back,
-  and the command's output is in the report. Files the commands change (a lock
-  file) are committed with the rewrite. Each command sees
+  the checkout after the rewrite. A non-zero exit aborts the unit, not the ones
+  after it: nothing is committed or pushed, deputy's rewrites and the commands'
+  changes are put back, and the command's output is in the report. Files the
+  commands change (a lock file) are committed with the rewrite. Each command sees
   `DEPUTY_VERSION_<TARGET>` (the version the unit leaves each target at; name
   upper-cased, non-alphanumerics as `_`) and `DEPUTY_TMPDIR` (a scratch directory
   outside the checkout).
@@ -551,7 +604,9 @@ jobs:
 Keep the static flags in a `deputy.toml` so workflows pass only what changes per
 run. Precedence is **CLI flag / env var → `deputy.toml` → built-in default**, so
 flags always win. Found at `./deputy.toml` (override with `--config` /
-`$DEPUTY_TOML`); everything works with no file at all, on defaults.
+`$DEPUTY_TOML`); everything works with no file at all, on defaults. A path given by
+`--config` or a non-empty `DEPUTY_TOML` has to exist: otherwise every command that
+reads the file stops with an error naming it (exit 2) instead of running on defaults.
 
 ```toml
 [images]                                    # optional: name -> ref, keeps targets DRY
@@ -599,6 +654,19 @@ and `tag-on-merge` falls back to it when the PR carries no `release-*` label (so
 a PR that never went through `pr-review`, or had its label removed, still gets
 the repo's intended behaviour). An explicit label always wins over the default —
 in particular a PR labelled `release-skip` never releases, whatever the default is.
+
+#### Labels starting with `release-` are reserved
+
+deputy knows exactly five: `release-skip`, `release-auto`, `release-patch`,
+`release-minor` and `release-major`. Any other label that starts with `release-`
+(`release-skipp`, say) is taken for a mistyped one, so do not use the prefix for
+labels of your own. `pr-review` fails its label check on it, also beside a valid
+label, and names it and the valid ones in the comment. deputy never removes it, and
+it does not get the default label either, so fix it on the PR.
+
+If such a PR is merged all the same, the unknown label is ignored: `tag-on-merge`
+releases by the valid label, or by the default when there is none, and adds a
+`::warning::` naming it.
 
 #### The default yields to an explicit label
 
@@ -773,6 +841,9 @@ Notes:
 * **It lands in the version commit.** deputy writes and `git add`s these files
   just before running semantic-release, which commits whatever is in the index —
   so they are part of the commit that gets tagged, not a dirty tree left behind.
+  If `git add` refuses a file (one `.gitignore` covers, say), the release stops
+  there, naming the files, before anything is committed or tagged. The same goes for
+  a package's changelog.
   When semantic-release reports that no release is due, the files are left alone.
 * `version_json` is stripped from the config handed to semantic-release, which
   knows nothing about it.
@@ -809,11 +880,16 @@ version_toml = ["plugins/plugin/pyproject.toml:project.version"]
 # version_variables, version_json
 ```
 
-On a merged PR, deputy releases the packages whose `path` the merge commit
-touched (`git diff <merge>^1 <merge>`), one semantic-release run each: the
-package's own version files, commit (`<name> <version>`), tag (`app-v1.3.0`) and
-Release. Packages the PR did not touch keep their version. `pr-review` lists the
-next version per touched package in its comment.
+On a merged PR, deputy releases the packages whose `path` the PR touched, one
+semantic-release run each: the package's own version files, commit (`<name>
+<version>`), tag (`app-v1.3.0`) and Release. Packages the PR did not touch keep
+their version. `pr-review` lists the next version per touched package in its comment.
+
+What the PR touched is its file list on GitHub, the same one the comment uses,
+together with the merge commit's diff (`git diff --no-renames <merge>^1 <merge>`).
+So every commit of a rebase merge counts, and a file moved from one package to
+another counts for both. If either list cannot be read, the job fails rather than
+skip a package.
 
 Two things differ from a single-package repo, both because semantic-release
 has no notion of paths — reading the commits since a package's last tag would
@@ -821,8 +897,11 @@ also count every other package's commits in that range:
 
 * **Under `release-auto` the bump comes from the PR title**: `fix:`/`perf:` patch,
   `feat:` minor, `!` or `BREAKING CHANGE` major (per `commit_parser_options`);
-  other types release nothing. An explicit `release-patch`/`-minor`/`-major`
-  label applies to every touched package; `release-skip` releases none.
+  other types release nothing. With `major_on_zero = false`, a breaking title is a
+  minor while the package's last released version is 0.x (or it has none yet), as
+  semantic-release does by itself. An explicit `release-patch`/`-minor`/`-major`
+  label applies to every touched package as it is, so `release-major` still takes
+  0.x to 1.0.0; `release-skip` releases none.
 * **deputy writes the changelog entry and the Release**: one entry per release
   (the PR title and link) in the package's changelog, staged so it lands in the
   version commit, and a GitHub Release for the tag with the same text.
@@ -833,7 +912,8 @@ not every package's version file), so each package names its own. A package
 with no tag of its own yet starts from semantic-release's default; to continue an
 existing version, tag the current commit (`git tag app-v1.2.0`) before the first
 release. Several touched packages are released one after another, and the first
-failure stops the rest. Without `[[release.packages]]` nothing changes.
+failure stops the rest; re-running the job releases those that are still missing.
+Without `[[release.packages]]` nothing changes.
 
 ## Releasing
 
@@ -891,7 +971,7 @@ precedence over it:
 
 | Env | Purpose |
 |---|---|
-| `DEPUTY_TOML` | Path to `deputy.toml` (default `./deputy.toml`). |
+| `DEPUTY_TOML` | Path to `deputy.toml` (default `./deputy.toml`). Empty counts as unset; a path that is no file is an error. |
 | `DEPUTY_MARKER` | Sticky-comment marker; overrides `[pr_review].marker`. Set to a previous bot's marker to keep an existing thread. |
 | `DEPUTY_DEFAULT_LABEL` | Default `release-*` label for a PR carrying none; overrides `[pr_review].default_label`. Empty counts as unset. |
 | `DEPUTY_CONFIG` | Use an existing semantic-release config file **as-is** instead of rendering one from `[release]` (back-compat). |

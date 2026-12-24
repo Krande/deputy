@@ -193,19 +193,19 @@ class _FakeResponse:
         return None
 
 
-def _capture_urlopen(monkeypatch) -> list:
+def _capture_requests(monkeypatch) -> list:
     requests: list = []
 
-    def fake_urlopen(req):
+    def fake_open_url(req):
         requests.append(req)
         return _FakeResponse(b'{"tag_name": "v1.0.0"}')
 
-    monkeypatch.setattr("deputy.github.urllib.request.urlopen", fake_urlopen)
+    monkeypatch.setattr("deputy.github.open_url", fake_open_url)
     return requests
 
 
 def test_request_uses_the_configured_api_base(monkeypatch):
-    requests = _capture_urlopen(monkeypatch)
+    requests = _capture_requests(monkeypatch)
     client = RestGitHubClient("tok", "owner/repo", api="https://git.example.com/api/v1/")
     client.latest_release("owner/lib")
     assert requests[0].full_url == "https://git.example.com/api/v1/repos/owner/lib/releases/latest"
@@ -214,6 +214,6 @@ def test_request_uses_the_configured_api_base(monkeypatch):
 
 def test_request_without_token_sends_no_auth_header(monkeypatch):
     # An empty "Bearer " is not anonymous: GitHub answers it with a 401.
-    requests = _capture_urlopen(monkeypatch)
+    requests = _capture_requests(monkeypatch)
     RestGitHubClient("", "owner/repo").latest_release("owner/lib")
     assert requests[0].get_header("Authorization") is None

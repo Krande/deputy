@@ -15,7 +15,7 @@ that on::
     path = "plugins/plugin"
     version_toml = ["plugins/plugin/pyproject.toml:project.version"]
 
-On a merged PR, the packages whose ``path`` the merge commit touched are released,
+On a merged PR, the packages whose ``path`` the PR touched are released,
 each by its own semantic-release run: its own version files, tag
 (``<name>-v<version>`` unless ``tag_format`` says otherwise), changelog entry and
 GitHub Release. Packages the PR did not touch keep their version.
@@ -26,7 +26,7 @@ semantic-release has no notion of paths:
 * **The bump comes from the PR, not from the history.** Under ``release-auto`` the
   level is read from the PR title (``fix:`` patch, ``feat:`` minor, ``!`` or
   ``BREAKING CHANGE`` major; other types release nothing), using the repo's
-  ``commit_parser_options``. Letting semantic-release read the commits since the
+  ``commit_parser_options`` and ``major_on_zero``. Letting semantic-release read the commits since the
   package's last tag would also count other packages' commits in that range. An
   explicit ``release-patch``/``-minor``/``-major`` label still forces the level.
 * **deputy writes the changelog entry and the GitHub Release.** semantic-release's
@@ -44,11 +44,12 @@ from __future__ import annotations
 import datetime as _dt
 import re
 import subprocess
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from .config import DEPUTY_RELEASE_KEYS, RELEASE_DEFAULTS, deep_merge
+from .tags import list_tags, tag_version
 
 # Keys of a [[release.packages]] entry that are deputy's own, not semantic-release's.
 PACKAGE_ONLY_KEYS = ("name", "path", "changelog_file")
@@ -151,39 +152,77 @@ def flag_from_title(title: str, parser_options: dict | None = None) -> str | Non
     return None
 
 
-def package_flag(decision_flag: str | None, title: str, package: Package) -> str | None:
-    """The force flag for one package: the label's, or the title's under release-auto."""
+def _breaking_is_minor(package: Package, tags_fn: Callable[[], Iterable[str]]) -> bool:
+    """Does ``major_on_zero = false`` hold the package's next breaking change at a minor?
+
+    semantic-release applies that key only when it works the level out itself, not to
+    a forced one. A forced level bumps the highest version tagged, or 0.0.0 without a
+    tag, so that is the version looked at. With ``allow_zero_version = false`` a 0.x
+    version goes to 1.0.0 whatever ``major_on_zero`` says.
+    """
+    settings = {**RELEASE_DEFAULTS, **package.overrides}
+    if settings["major_on_zero"] or not settings["allow_zero_version"]:
+        return False
+    versions = [tag_version(tag, package.tag_format) for tag in tags_fn()]
+    return all(version.startswith("0.") for version in versions if version)
+
+
+def package_flag(
+    decision_flag: str | None,
+    title: str,
+    package: Package,
+    *,
+    tags_fn: Callable[[], Iterable[str]] = list_tags,
+) -> str | None:
+    """The force flag for one package: the label's, or the title's under release-auto.
+
+    A major the title asks for is a minor while ``major_on_zero = false`` applies; one
+    an explicit ``release-major`` label asks for stays a major.
+    """
     if decision_flag is None:
         return None
     if decision_flag:
         return decision_flag
-    return flag_from_title(title, package.overrides.get("commit_parser_options"))
+    flag = flag_from_title(title, package.overrides.get("commit_parser_options"))
+    if flag == "--major" and _breaking_is_minor(package, tags_fn):
+        return "--minor"
+    return flag
 
 
 def changed_files(merge_sha: str | None, runner: Callable = subprocess.run) -> list[str]:
     """Files the merge commit changed against its first parent (``HEAD`` if no sha).
 
-    Works for squash, rebase and merge commits: the first parent is ``main`` before
-    the merge either way. Raises ``RuntimeError`` when git cannot say -- guessing
+    For a squash or merge commit that is the whole PR. A rebase merge lands several
+    commits and this sees only the last one, which is why the caller adds the PR's own
+    file list. ``--no-renames`` reports a moved file under its old path too, so the
+    package it left counts as changed; ``-z`` keeps git from quoting non-ASCII paths.
+
+    Raises ``RuntimeError`` when git cannot say -- guessing
     "nothing changed" would release nothing, silently.
     """
     rev = merge_sha or "HEAD"
     res = runner(
-        ["git", "diff", "--name-only", f"{rev}^1", rev],
+        ["git", "diff", "--no-renames", "--name-only", "-z", f"{rev}^1", rev],
         capture_output=True,
-        text=True,
+        encoding="utf-8",
+        errors="surrogateescape",
         check=False,
     )
     if getattr(res, "returncode", 1) != 0:
         raise RuntimeError(
             f"git could not list the files changed by {rev}: {getattr(res, 'stderr', '')}"
         )
-    return [line.strip() for line in (res.stdout or "").splitlines() if line.strip()]
+    return [path for path in (res.stdout or "").split("\0") if path]
+
+
+def release_notes(title: str, number: int, url: str | None) -> str:
+    """The PR as one line of release notes."""
+    ref = f"[#{number}]({url})" if url else f"#{number}"
+    return f"* {title} ({ref})"
 
 
 def changelog_entry(tag: str, title: str, number: int, url: str | None, today: _dt.date) -> str:
-    ref = f"[#{number}]({url})" if url else f"#{number}"
-    return f"## {tag} ({today.isoformat()})\n\n* {title} ({ref})\n"
+    return f"## {tag} ({today.isoformat()})\n\n{release_notes(title, number, url)}\n"
 
 
 def add_changelog_entry(path: Path, entry: str) -> None:

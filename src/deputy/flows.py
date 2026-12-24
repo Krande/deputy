@@ -7,11 +7,13 @@ CLI wires the real ones; tests wire fakes.
 
 from __future__ import annotations
 
+import os
 import pathlib
 from collections.abc import Callable, Sequence
 
 from .actions_io import (
     PullRequestEvent,
+    annotate,
     is_fork_pull_request,
     is_push_event,
     parse_pull_request,
@@ -24,8 +26,22 @@ from .config import fill_template
 from .github import GitHubClient, GitHubError, upsert_sticky_comment
 from .gitops import container_images, set_container_images, set_image
 from .gitutils import commit_and_push, commit_to_branch, seed_title_commit
-from .labels import DEFAULT_LABEL, LABEL_PALETTE, SILENCE_LABEL, BumpDecision, decide_bump
-from .packages import Package, changed_files, package_flag, touched_packages
+from .labels import (
+    DEFAULT_LABEL,
+    LABEL_PALETTE,
+    RESERVED_PREFIX,
+    SILENCE_LABEL,
+    BumpDecision,
+    decide_bump,
+)
+from .no_release import release_settings, release_tag_format, why_no_release
+from .packages import (
+    Package,
+    changed_files,
+    package_flag,
+    release_notes,
+    touched_packages,
+)
 from .pr_checks import PrChecks, title_ok
 from .release_watch import (
     DEFAULT_BRANCH_PREFIX,
@@ -46,8 +62,16 @@ from .release_watch import (
     replace_pinned,
     target_files,
 )
+from .release_watch_plan import git_restore, put_back, uncommitted_copies
 from .sshkey import key_basename, keygen_argv, resolve_email, unique_path
-from .version import package_version_lines, run_package_release, run_release, version_line_for
+from .tags import list_tags, release_tags_containing, tag_version
+from .version import (
+    UNKNOWN_VERSION_LINE,
+    package_version_lines,
+    run_package_release,
+    run_release,
+    version_line_for,
+)
 
 #: HTTP statuses that mean "this token may not write here". 403 is what a
 #: read-only GITHUB_TOKEN gets ("Resource not accessible by integration"): a fork
@@ -123,7 +147,8 @@ def pr_review(
     again once an explicit release-* label appears alongside it: two release-*
     labels mean no release is cut at all, so leaving its own default behind is
     how deputy would quietly suppress the release it exists to arrange. Two
-    explicit labels are left alone and still fail the check.
+    explicit labels are left alone and still fail the check, and so is a ``release-*``
+    label deputy does not know.
 
     Returns 0 when the checks pass, 1 when they fail (so the workflow step goes red).
     """
@@ -151,7 +176,11 @@ def pr_review(
     # list unconditionally.
     try:
         labels = list(client.list_labels(pr.number))
-    except Exception:  # any read failure degrades to the payload
+    except Exception as exc:  # any read failure degrades to the payload
+        print(
+            "deputy: could not read the PR's live labels; using the event payload's: "
+            + " ".join(f"{type(exc).__name__}: {exc}".split())
+        )
         labels = list(pr.labels)
 
     if ensure_labels:
@@ -161,7 +190,7 @@ def pr_review(
     # Default a missing release-* label to the configured default (and reflect
     # it locally). Read-only, the label cannot be applied, but the decision is
     # still made as if it were -- tag-on-merge falls back to the same default.
-    if not any(label.startswith("release-") for label in labels):
+    if not any(label.startswith(RESERVED_PREFIX) for label in labels):
         write("label the PR", client.add_labels, pr.number, [default_label])
         labels.append(default_label)
 
@@ -183,13 +212,23 @@ def pr_review(
 
     checks = PrChecks(
         title_ok=title_ok(pr.title),
-        label_ok=not decision.multiple,
+        label_ok=not decision.multiple and not decision.unknown,
         has_source_key=has_source_key,
         secrets_withheld_from=secrets_withheld_from,
+        unknown_labels=decision.unknown,
     )
 
-    seed_fn(pr.title)
-    if packages:
+    # The preview needs the title as a commit. Without it the answer would be about
+    # the base branch, so say there is none; the checks do not depend on it.
+    seeded = True
+    try:
+        seed_fn(pr.title)
+    except Exception as exc:
+        seeded = False
+        print(f"deputy: could not commit the PR title for the version preview: {exc}")
+    if not seeded and decision.release:
+        version_line = UNKNOWN_VERSION_LINE
+    elif packages:
         touched = touched_packages(packages, client.list_pr_files(pr.number))
         version_line = (package_lines_fn or package_version_lines)(decision, pr.title, touched)
     else:
@@ -245,6 +284,7 @@ def merged_pr_for_push(
     sleep_fn: Callable[[float], None] | None = None,
     attempts: int = PR_LOOKUP_ATTEMPTS,
     delay: float = PR_LOOKUP_DELAY_S,
+    summary_fn: Callable[[str], None] | None = None,
 ) -> PullRequestEvent | None:
     """The merged PR whose merge produced the pushed commit, or None (with a log line).
 
@@ -263,7 +303,8 @@ def merged_pr_for_push(
     2. failing that, the commit has no merged PR whose merge commit it is (a
        release commit is a direct push), so there is nothing to release.
 
-    The same no-PR rule makes direct pushes and bot commits release nothing.
+    The same no-PR rule makes direct pushes and bot commits release nothing. That is
+    legitimate, so it is reported as a notice, not a warning.
     """
     sleep_fn = sleep_fn or _sleep
     push = parse_push(event)
@@ -285,9 +326,11 @@ def merged_pr_for_push(
                 return found
         if attempt < attempts:
             sleep_fn(delay)
-    print(
+    annotate(
+        "notice",
         f"No merged pull request is associated with {push.sha[:12]} (a direct push, a bot "
-        "commit or a release commit); nothing to release."
+        "commit or a release commit); nothing to release.",
+        summary_fn=summary_fn,
     )
     return None
 
@@ -296,6 +339,89 @@ def _sleep(seconds: float) -> None:
     import time
 
     time.sleep(seconds)
+
+
+def _tags_or_error() -> frozenset[str] | Exception:
+    try:
+        return list_tags()
+    except Exception as exc:  # reported after the release, which it must not stop
+        return exc
+
+
+def _warn_if_nothing_released(
+    tags_before: frozenset[str] | Exception,
+    pr: PullRequestEvent,
+    flag: str,
+    *,
+    config_file: str,
+    summary_fn: Callable[[str], None] | None,
+) -> None:
+    """Warn when a release run that exited 0 made no tag although one was asked for.
+
+    The release has already happened (or not) by now, so whatever goes wrong here is
+    logged and dropped: it must never turn a finished release into a failed job.
+    """
+    try:
+        if isinstance(tags_before, Exception):
+            raise tags_before
+        reason = why_no_release(
+            tags_before,
+            flag=flag,
+            title=pr.title,
+            merge_sha=pr.merge_commit_sha,
+            config_file=config_file,
+        )
+        if reason:
+            annotate("warning", f"No release for PR #{pr.number}: {reason}.", summary_fn=summary_fn)
+    except Exception as exc:
+        detail = f"{type(exc).__name__}: {exc}"
+        print(f"deputy: could not check whether a release was made: {' '.join(detail.split())}")
+
+
+def _finish_released(
+    tag_formats: dict[str, str],
+    pr: PullRequestEvent,
+    client: GitHubClient | None,
+    summary_fn: Callable[[str], None] | None,
+) -> set[str]:
+    """On a re-run: which of ``tag_formats`` (name -> format) are already released.
+
+    A release run can fail after its tag was pushed, typically while creating the
+    GitHub Release. Running it again must not cut another version, so a merge commit
+    a release tag already contains counts as released, by the earliest such tag, and
+    only a missing Release is still created.
+
+    Every Release is looked up before the first one is created, and all of this
+    happens before any bump. git and API errors propagate: going on after one could
+    release the merge a second time.
+    """
+    found: dict[str, tuple[list[str], bool]] = {}
+    for name, tag_format in tag_formats.items():
+        tags = release_tags_containing(pr.merge_commit_sha or "HEAD", tag_format)
+        if tags:
+            found[name] = (tags, client is not None and not client.has_release(tags[0]))
+
+    for name, (tags, missing) in found.items():
+        tag = tags[0]
+        what = f"{name}: " if name else ""
+        print(f"{what}PR #{pr.number} is already released in {tag}; this re-run does not bump.")
+        if client is None:
+            annotate(
+                "warning",
+                f"{what}{tag} already contains PR #{pr.number}. Its GitHub Release may be "
+                "missing: this event gives no API access to look.",
+                summary_fn=summary_fn,
+            )
+        elif missing:
+            client.create_release(
+                tag,
+                tag,
+                release_notes(pr.title, pr.number, pr.html_url or None),
+                prerelease="-" in (tag_version(tag, tag_formats[name]) or ""),
+                latest=len(tags) == 1,
+            )
+            print(f"{what}created the missing GitHub Release for {tag}.")
+    return set(found)
 
 
 def tag_on_merge(
@@ -310,6 +436,8 @@ def tag_on_merge(
     changed_files_fn: Callable[[str | None], list[str]] | None = None,
     package_release_fn: Callable[[Package, str, object], int] | None = None,
     sleep_fn: Callable[[float], None] | None = None,
+    summary_fn: Callable[[str], None] | None = None,
+    rerun: bool = False,
 ) -> int:
     """On a merged PR, run semantic-release to tag/release per the release label.
 
@@ -324,7 +452,7 @@ def tag_on_merge(
       from the payload, as before.
 
     With ``packages`` (``[[release.packages]]``, see :mod:`deputy.packages`) each
-    package the merge commit touched is released on its own, at the label's level
+    package the PR touched is released on its own, at the label's level
     or -- under ``release-auto`` -- the level the PR title asks for. ``client``
     creates their GitHub Releases. Packages are released one after another and the
     first failure stops the rest.
@@ -342,6 +470,16 @@ def tag_on_merge(
     dependency in a lockfile. Empty by default, so a repo that declares none
     behaves exactly as before.
 
+    ``rerun`` says this is a re-run of an earlier attempt. What a release tag already
+    contains is then not bumped again, see :func:`_finish_released`; packages the
+    earlier attempt did not get to are released as usual. A first attempt never looks,
+    also when an earlier queued run's tag already contains its commit.
+
+    When a release was asked for and none was cut, the reason is shown as a
+    ``::warning::`` annotation and a job summary line (``summary_fn``, default
+    ``$GITHUB_STEP_SUMMARY``) -- see :mod:`deputy.no_release`. It never changes the
+    return code.
+
     Returns the release subprocess's return code, or 0 when nothing is released.
     """
     release_fn = release_fn or (
@@ -351,10 +489,18 @@ def tag_on_merge(
     if is_push_event(event):
         if client is None:
             raise ValueError("tag_on_merge on a push event needs a GitHub client")
-        found = merged_pr_for_push(event, client, sleep_fn=sleep_fn)
+        found = merged_pr_for_push(event, client, sleep_fn=sleep_fn, summary_fn=summary_fn)
         if found is None:
             return 0
         pr = found
+    elif not event.get("pull_request"):
+        annotate(
+            "warning",
+            "The event carries no pull request (it is neither a push nor a pull request "
+            "event); nothing to release.",
+            summary_fn=summary_fn,
+        )
+        return 0
     else:
         pr = parse_pull_request(event)
         if not pr.merged:
@@ -362,6 +508,22 @@ def tag_on_merge(
             return 0
 
     decision = decide_bump(pr.labels, default_label)
+    if decision.unknown:
+        effect = "" if decision.multiple else f"; it counts as {decision.label}"
+        annotate(
+            "warning",
+            f"PR #{pr.number} merged with a release label deputy does not know, which is "
+            f"ignored: {', '.join(decision.unknown)}{effect}.",
+            summary_fn=summary_fn,
+        )
+    if decision.multiple:
+        explicit = [label for label in decision.present if label != default_label]
+        annotate(
+            "warning",
+            f"No release for PR #{pr.number}: it merged with more than one release-* label "
+            f"({', '.join(explicit)}).",
+            summary_fn=summary_fn,
+        )
     if not decision.release:
         print(f"No release ({decision.reason}).")
         return 0
@@ -384,23 +546,45 @@ def tag_on_merge(
                     create_release_fn=release_client.create_release,
                 )
 
-        files = (changed_files_fn or changed_files)(pr.merge_commit_sha or None)
+        # The merge commit's own diff, plus the list the PR comment is made from: a
+        # rebase merge's last commit is not the whole PR. Either one failing raises.
+        files = list((changed_files_fn or changed_files)(pr.merge_commit_sha or None))
+        if client is not None:
+            files += client.list_pr_files(pr.number)
         touched = touched_packages(packages, files)
         if not touched:
             print("No package changed by this PR; nothing to release.")
             return 0
+        due: list[tuple[Package, str]] = []
         for package in touched:
             flag = package_flag(decision.flag, pr.title, package)
             if flag is None:
                 print(f"{package.name}: no release (the title {pr.title!r} asks for none).")
-                continue
+            else:
+                due.append((package, flag))
+        if rerun:
+            formats = {package.name: package.tag_format for package, _ in due}
+            done = _finish_released(formats, pr, client, summary_fn)
+            due = [(package, flag) for package, flag in due if package.name not in done]
+        for package, flag in due:
             rc = package_release_fn(package, flag, pr)
             if rc:
                 return rc
         return 0
 
+    if rerun:
+        tag_format = release_tag_format(release_settings(config_file))
+        if _finish_released({"": tag_format}, pr, client, summary_fn):
+            return 0
+
     print(f"Releasing (label={decision.label}, flag={decision.flag or 'auto'}) …")
-    return release_fn(decision.flag)
+    tags_before = _tags_or_error()
+    rc = release_fn(decision.flag)
+    if rc == 0:
+        _warn_if_nothing_released(
+            tags_before, pr, decision.flag or "", config_file=config_file, summary_fn=summary_fn
+        )
+    return rc
 
 
 def gitops_update(
@@ -458,6 +642,36 @@ def latest_upstream_version(client: GitHubClient, repo: str) -> str | None:
     return pick_latest_tag(client.list_tags(repo))
 
 
+class _TargetWrites:
+    """The writer one release-watch target gets: it remembers what it rewrote."""
+
+    def __init__(
+        self,
+        repo_dir: str,
+        writer: Callable[[str, str], None],
+        restore_fn: Callable[[str, Sequence[str]], None],
+    ) -> None:
+        self._repo_dir = repo_dir
+        self._writer = writer
+        self._restore_fn = restore_fn
+        self._paths: list[str] = []
+        self._copies: dict[str, bytes] = {}
+
+    def __call__(self, path: str, text: str) -> None:
+        # Absolute, because git is run from repo_dir and `path` starts with it.
+        full = os.path.abspath(path)
+        if full not in self._paths:
+            self._copies.update(uncommitted_copies(self._repo_dir, [full]))
+            self._paths.append(full)
+        self._writer(path, text)
+
+    def undo(self) -> None:
+        """Put the files this target wrote back, and no others."""
+        if self._paths:
+            self._restore_fn(self._repo_dir, self._paths)
+            put_back(self._repo_dir, self._copies)
+
+
 def release_watch(
     targets: list[dict],
     client: GitHubClient,
@@ -469,6 +683,7 @@ def release_watch(
     writer: Callable[[str, str], None] | None = None,
     commit_fn: Callable[..., None] | None = None,
     upstream_client: GitHubClient | None = None,
+    restore_fn: Callable[[str, Sequence[str]], None] | None = None,
 ) -> int:
     """For each watched target, open/update a PR bumping a pinned dependency.
 
@@ -478,8 +693,14 @@ def release_watch(
     existing open one — idempotent by head branch). Up-to-date targets are no-ops.
     With ``dry_run`` the change is computed and printed but nothing is written,
     committed, or opened. All I/O is injected so this unit-tests without a repo or
-    network. Returns 0 when every target succeeds, 1 if any pattern failed to
-    match (so the workflow step goes red on a stale/misconfigured pattern).
+    network. Returns 0 when every target succeeds, 1 if any of them failed (so the
+    workflow step goes red).
+
+    A target that fails -- an API error, a latest tag that is no version, a missing
+    file, a git command, a pattern that matches nothing -- is reported by name and
+    the remaining targets still run. The files it had rewritten are put back first,
+    or the next target's branch would pick them up. A ``KeyError`` is a mistake in
+    the configuration and still ends the run.
 
     ``client`` opens the PRs on the consumer repo; ``upstream_client`` (default:
     the same client) looks the upstream releases up. They differ when the two live
@@ -497,17 +718,26 @@ def release_watch(
 
     rc = 0
     for target in targets:
-        rc |= _watch_one(
-            target,
-            client,
-            upstream_client,
-            repo_dir=repo_dir,
-            base=base,
-            dry_run=dry_run,
-            reader=reader,
-            writer=writer,
-            commit_fn=commit_fn,
-        )
+        writes = _TargetWrites(repo_dir, writer, restore_fn or git_restore)
+        try:
+            rc |= _watch_one(
+                target,
+                client,
+                upstream_client,
+                repo_dir=repo_dir,
+                base=base,
+                dry_run=dry_run,
+                reader=reader,
+                writer=writes,
+                commit_fn=commit_fn,
+            )
+        except KeyError:
+            writes.undo()
+            raise
+        except Exception as exc:
+            writes.undo()
+            print(f"[{target['name']}] error: {str(exc) or type(exc).__name__}")
+            rc = 1
     return rc
 
 

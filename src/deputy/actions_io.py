@@ -6,8 +6,10 @@ everything here is trivially fakeable in tests (pass explicit paths).
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
+from collections.abc import Callable
 from dataclasses import dataclass
 
 
@@ -120,6 +122,13 @@ def parse_push(event: dict) -> PushEvent:
     )
 
 
+def is_rerun(attempt: str | None = None) -> bool:
+    """Is this a re-run of a workflow run (``GITHUB_RUN_ATTEMPT`` above 1)?"""
+    if attempt is None:
+        attempt = os.environ.get("GITHUB_RUN_ATTEMPT", "")
+    return attempt.isdecimal() and int(attempt) > 1
+
+
 def append_step_summary(text: str, path: str | None = None) -> None:
     """Append markdown to the job summary (GITHUB_STEP_SUMMARY). No-op outside Actions."""
     path = path or os.environ.get("GITHUB_STEP_SUMMARY")
@@ -127,6 +136,24 @@ def append_step_summary(text: str, path: str | None = None) -> None:
         return
     with open(path, "a", encoding="utf-8") as fh:
         fh.write(text.rstrip("\n") + "\n")
+
+
+def escape_command_data(text: str) -> str:
+    """Escape a workflow command's message, so it stays one line and is shown verbatim."""
+    return text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+
+
+def annotate(level: str, message: str, *, summary_fn: Callable[[str], None] | None = None) -> None:
+    """Show ``message`` on the run's page: a ``::level::`` annotation and a summary line.
+
+    ``level`` is ``notice``, ``warning`` or ``error``. An annotation explains a
+    result, it never changes one, so a summary file that cannot be written is ignored.
+    """
+    print(f"::{level}::{escape_command_data(message)}", flush=True)
+    with contextlib.suppress(OSError):
+        (summary_fn or append_step_summary)(
+            f"**{level.capitalize()}:** {' '.join(message.split())}\n"
+        )
 
 
 def set_output(name: str, value: str, path: str | None = None) -> None:

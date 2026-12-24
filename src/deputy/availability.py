@@ -30,6 +30,8 @@ import urllib.parse
 import urllib.request
 from typing import Protocol
 
+from .redirects import open_url
+
 DEFAULT_SUBDIRS = ("noarch", "linux-64")
 USER_AGENT = "deputy-release-watch"
 ANACONDA_API = "https://api.anaconda.org"
@@ -127,7 +129,7 @@ class HttpAvailability:
         if token:
             req.add_header("Authorization", f"Bearer {token}")
         try:
-            with urllib.request.urlopen(req, timeout=self._timeout) as resp:
+            with open_url(req, timeout=self._timeout) as resp:
                 return resp.status, resp.read(), dict(resp.headers)
         except urllib.error.HTTPError as exc:
             return exc.code, b"", dict(exc.headers or {})

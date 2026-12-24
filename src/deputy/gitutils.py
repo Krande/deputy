@@ -26,12 +26,13 @@ def run_checked(args: Sequence[str]) -> object:
     return subprocess.run(args, check=True)
 
 
-def seed_title_commit(title: str, runner: Runner = subprocess.run) -> None:
+def seed_title_commit(title: str, runner: Runner = run_checked) -> None:
     """Create an empty commit carrying the PR title.
 
     The PR-review version calc runs on the base ref, where the PR's own commits
     aren't present yet. Seeding the title as a conventional commit lets
-    semantic-release preview what the merge would release.
+    semantic-release preview what the merge would release. Raises when git fails:
+    without the commit, the preview would be of the base branch alone.
     """
     runner(["git", "config", "user.email", "pr-review-bot@users.noreply.github.com"])
     runner(["git", "config", "user.name", "pr-review-bot"])
@@ -146,14 +147,21 @@ def commit_to_branch(
         if push:
             runner(["git", "-C", cwd, "push", "--force-with-lease", "-u", "origin", branch])
     finally:
-        runner(["git", "-C", cwd, "checkout", base])
+        try:
+            runner(["git", "-C", cwd, "checkout", base])
+        except subprocess.CalledProcessError:
+            # `base` cannot be checked out (no such branch here, say). Going back to
+            # where this started serves the same purpose: a caller that carries on
+            # with its next target must not branch from this one's commit.
+            runner(["git", "-C", cwd, "checkout", "-"])
+            raise
 
 
 def stage_paths(
     paths: Sequence[str],
     *,
     cwd: str | None = None,
-    runner: Runner = subprocess.run,
+    runner: Runner = run_checked,
 ) -> None:
     """``git add`` ``paths`` without committing.
 
@@ -161,8 +169,17 @@ def stage_paths(
     ``[release].version_json``): semantic-release commits whatever is in the
     index, so staging beforehand lands the change in the version commit instead
     of leaving it dirty in the tree.
+
+    Raises ``RuntimeError`` naming the files when git refuses (an ignored file, say):
+    the release would otherwise be committed and tagged without them.
     """
     if not paths:
         return
     prefix = ["git", "-C", cwd] if cwd else ["git"]
-    runner([*prefix, "add", "--", *paths])
+    try:
+        runner([*prefix, "add", "--", *paths])
+    except subprocess.CalledProcessError as exc:
+        raise RuntimeError(
+            f"git add failed (exit {exc.returncode}) for {', '.join(paths)}; "
+            "this release was not committed or tagged"
+        ) from exc

@@ -2,12 +2,19 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
+
+from .labels import RELEASE_FORCE_FLAG, RESERVED_PREFIX
 from .pr_checks import PrChecks
 
 # Hidden HTML marker used to find-and-update the single sticky comment.
 # Override per-repo with the DEPUTY_MARKER env var (e.g. to keep an existing
 # comment thread from a previous bot alive).
 MARKER = "<!-- DEPUTY_PR_BOT -->"
+
+
+def _code_list(names: Iterable[str]) -> str:
+    return ", ".join(f"`{name}`" for name in names)
 
 
 def render_body(checks: PrChecks, version_line: str, note: str | None = None) -> str:
@@ -27,13 +34,21 @@ def render_body(checks: PrChecks, version_line: str, note: str | None = None) ->
         )
     else:
         source_key_line = " * ℹ️ SOURCE_KEY secret not set (only needed for automated release)"
+    if checks.unknown_labels:
+        label_line = (
+            f" * ❌ Unknown release label: {_code_list(checks.unknown_labels)}. Labels starting "
+            f"with `{RESERVED_PREFIX}` are reserved; use exactly one of "
+            f"{_code_list(RELEASE_FORCE_FLAG)}"
+        )
+    elif checks.label_ok:
+        label_line = " * ✅ Exactly one release label"
+    else:
+        label_line = " * ❌ Use exactly one release-* label (skip/auto/patch/minor/major)"
     lines = [
         " * ✅ PR title is ok"
         if checks.title_ok
         else " * ❌ PR title must start with one of: fix: feat: fix!: feat!: chore:",
-        " * ✅ Exactly one release label"
-        if checks.label_ok
-        else " * ❌ Use exactly one release-* label (skip/auto/patch/minor/major)",
+        label_line,
         source_key_line,
         version_line,
     ]

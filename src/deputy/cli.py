@@ -34,6 +34,8 @@ Env used:
     GITHUB_EVENT_PATH   event payload JSON (provided by Actions)
     GITHUB_EVENT_NAME, GITHUB_ACTOR  tell a run GitHub withholds secrets from
                         (Dependabot, fork PR) from a repo without SOURCE_KEY
+    GITHUB_RUN_ATTEMPT  above 1 on a re-run: tag-on-merge then finishes a release that
+                        is already tagged instead of bumping again
     HAS_SOURCE_KEY      "true"/"false" — informational SOURCE_KEY presence (pr-review)
     DEPUTY_TOML         path to deputy.toml (default: ./deputy.toml)
     DEPUTY_MARKER       override the sticky-comment marker
@@ -51,10 +53,11 @@ import pathlib
 import subprocess
 import sys
 
-from .actions_io import is_push_event, read_event, secrets_withheld_from
+from .actions_io import is_push_event, is_rerun, read_event, secrets_withheld_from
 from .availability import HttpAvailability
 from .comment import MARKER
 from .config import (
+    ConfigError,
     compose_image,
     fill_template,
     find_release_watch_group,
@@ -136,6 +139,7 @@ def cmd_tag_on_merge(args: argparse.Namespace) -> int:
         version_json=version_json_paths(cfg),
         packages=packages,
         client=client,
+        rerun=is_rerun(),
     )
 
 
@@ -483,7 +487,13 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     args = parser.parse_args(argv)
+    try:
+        return _run(args)
+    except ConfigError as exc:
+        return _fail(str(exc))
 
+
+def _run(args: argparse.Namespace) -> int:
     if args.command == "pr-review":
         return cmd_pr_review(args)
     if args.command == "tag-on-merge":
