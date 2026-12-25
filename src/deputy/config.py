@@ -14,6 +14,7 @@ overrides.
 from __future__ import annotations
 
 import os
+import re
 import tempfile
 import tomllib
 from pathlib import Path
@@ -22,6 +23,7 @@ from typing import Any
 import tomli_w
 
 from .labels import DEFAULT_LABEL, RELEASE_FORCE_FLAG
+from .tags import message_with_run_id
 
 DEFAULT_CONFIG_FILE = "deputy.toml"
 
@@ -167,6 +169,28 @@ def version_json_paths(cfg: dict) -> list[str]:
     :mod:`deputy.jsonversion`.
     """
     return list(cfg.get("release", {}).get("version_json", []))
+
+
+def with_run_id(overrides: dict | None, run_id: str | None) -> dict:
+    """``overrides`` whose release commits name the workflow run (as they are without one).
+
+    semantic-release keeps its release commits out of the changelog by a pattern made
+    from ``commit_message``, which with an id in it no longer fits those of other runs.
+    So the message without the id is excluded as well.
+    """
+    overrides = overrides or {}
+    if not run_id:
+        return overrides
+    message = overrides.get("commit_message", RELEASE_DEFAULTS["commit_message"])
+    pattern = re.escape(message.strip()).replace(re.escape("{version}"), r"\d+\.\d+\.\d+\S*")
+    excluded = overrides.get("changelog", {}).get("exclude_commit_patterns", [])
+    return deep_merge(
+        overrides,
+        {
+            "commit_message": message_with_run_id(message, run_id),
+            "changelog": {"exclude_commit_patterns": [*excluded, pattern]},
+        },
+    )
 
 
 def render_release_config(overrides: dict | None = None) -> str:

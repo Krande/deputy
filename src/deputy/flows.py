@@ -22,7 +22,7 @@ from .actions_io import (
 from .actions_io import append_step_summary as _append_step_summary
 from .actions_io import set_output as _set_output
 from .comment import MARKER, render_body
-from .config import fill_template
+from .config import RELEASE_DEFAULTS, fill_template
 from .github import GitHubClient, GitHubError, upsert_sticky_comment
 from .gitops import container_images, set_container_images, set_image
 from .gitutils import commit_and_push, commit_to_branch, seed_title_commit
@@ -64,7 +64,13 @@ from .release_watch import (
 )
 from .release_watch_plan import git_restore, put_back, uncommitted_copies
 from .sshkey import key_basename, keygen_argv, resolve_email, unique_path
-from .tags import list_tags, release_tags_containing, tag_version
+from .tags import (
+    level_given,
+    list_tags,
+    release_run_id,
+    release_tags_containing,
+    tag_version,
+)
 from .version import (
     UNKNOWN_VERSION_LINE,
     package_version_lines,
@@ -378,32 +384,79 @@ def _warn_if_nothing_released(
         print(f"deputy: could not check whether a release was made: {' '.join(detail.split())}")
 
 
+#: Force flags from the lowest level to the highest; None releases nothing.
+_LEVELS = (None, "--patch", "--minor", "--major")
+
+
+def _level(flag: str | None) -> str:
+    return flag.removeprefix("--") if flag else "none"
+
+
 def _finish_released(
-    tag_formats: dict[str, str],
+    asked: Sequence[tuple[Package, str | None]],
     pr: PullRequestEvent,
     client: GitHubClient | None,
+    run_id: str | None,
     summary_fn: Callable[[str], None] | None,
-) -> set[str]:
-    """On a re-run: which of ``tag_formats`` (name -> format) are already released.
+) -> dict[str, str | None]:
+    """On a re-run: what release tags that contain the merge leave to do.
 
-    A release run can fail after its tag was pushed, typically while creating the
-    GitHub Release. Running it again must not cut another version, so a merge commit
-    a release tag already contains counts as released, by the earliest such tag, and
-    only a missing Release is still created.
+    ``asked`` pairs what is released with the level the PR asks for. The result maps
+    each name such a tag was found for to the level to release at now, or to None when
+    it is finished:
+
+    * A tag this run made (its release commit names ``run_id``): the run failed after
+      pushing it, typically while creating the GitHub Release. Only a missing Release
+      is still created.
+    * Only tags other runs made, which started from a tip that had this merge: finished
+      if they gave at least the level asked for, else released at that level.
+    * A tag that doesn't tell its run: it may be this run's, and a second bump can't be
+      taken back. So it is treated as such, with a warning if it gave less.
 
     Every Release is looked up before the first one is created, and all of this
     happens before any bump. git and API errors propagate: going on after one could
     release the merge a second time.
     """
-    found: dict[str, tuple[list[str], bool]] = {}
-    for name, tag_format in tag_formats.items():
-        tags = release_tags_containing(pr.merge_commit_sha or "HEAD", tag_format)
-        if tags:
-            found[name] = (tags, client is not None and not client.has_release(tags[0]))
+    result: dict[str, str | None] = {}
+    finish: list[tuple[Package, str, bool, bool]] = []
+    for package, flag in asked:
+        what = f"{package.name}: " if package.name else ""
+        tags = release_tags_containing(pr.merge_commit_sha or "HEAD", package.tag_format)
+        if not tags:
+            continue
+        result[package.name] = None
+        message = package.overrides.get("commit_message", RELEASE_DEFAULTS["commit_message"])
+        run_ids = {tag: release_run_id(tag, package.tag_format, message) for tag in tags}
+        own = [tag for tag in tags if run_id and run_ids[tag] == run_id]
+        unknown = [tag for tag in tags if run_id is None or run_ids[tag] is None]
+        given = level_given(tags, package.tag_format)
+        too_low = _LEVELS.index(given) < _LEVELS.index(flag)
+        if own or unknown:
+            tag = (own or unknown)[0]
+            missing = client is not None and not client.has_release(tag)
+            finish.append((package, tag, missing, tag == tags[-1]))
+            if too_low and not own:
+                annotate(
+                    "warning",
+                    f"{what}PR #{pr.number} asks for a {_level(flag)} release, but the release "
+                    f"that contains it, {tags[-1]}, has a lower level ({_level(given)}). Which run "
+                    f"made {tag} is not known, so this re-run does not bump.",
+                    summary_fn=summary_fn,
+                )
+        elif too_low:
+            print(
+                f"{what}{tags[-1]} by another run contains PR #{pr.number}, but not at the "
+                f"level it asks for; releasing a {_level(flag)}."
+            )
+            result[package.name] = flag
+        else:
+            print(
+                f"{what}PR #{pr.number} is already released in {tags[-1]} by another run; "
+                "this re-run does not bump."
+            )
 
-    for name, (tags, missing) in found.items():
-        tag = tags[0]
-        what = f"{name}: " if name else ""
+    for package, tag, missing, latest in finish:
+        what = f"{package.name}: " if package.name else ""
         print(f"{what}PR #{pr.number} is already released in {tag}; this re-run does not bump.")
         if client is None:
             annotate(
@@ -417,11 +470,11 @@ def _finish_released(
                 tag,
                 tag,
                 release_notes(pr.title, pr.number, pr.html_url or None),
-                prerelease="-" in (tag_version(tag, tag_formats[name]) or ""),
-                latest=len(tags) == 1,
+                prerelease="-" in (tag_version(tag, package.tag_format) or ""),
+                latest=latest,
             )
             print(f"{what}created the missing GitHub Release for {tag}.")
-    return set(found)
+    return result
 
 
 def tag_on_merge(
@@ -438,6 +491,7 @@ def tag_on_merge(
     sleep_fn: Callable[[float], None] | None = None,
     summary_fn: Callable[[str], None] | None = None,
     rerun: bool = False,
+    run_id: str | None = None,
 ) -> int:
     """On a merged PR, run semantic-release to tag/release per the release label.
 
@@ -470,10 +524,11 @@ def tag_on_merge(
     dependency in a lockfile. Empty by default, so a repo that declares none
     behaves exactly as before.
 
-    ``rerun`` says this is a re-run of an earlier attempt. What a release tag already
-    contains is then not bumped again, see :func:`_finish_released`; packages the
-    earlier attempt did not get to are released as usual. A first attempt never looks,
-    also when an earlier queued run's tag already contains its commit.
+    ``rerun`` says this is a re-run of an earlier attempt of workflow run ``run_id``.
+    What that attempt released is then not bumped again, nor what another run released
+    at the level this PR asks for, see :func:`_finish_released`; packages the earlier
+    attempt did not get to are released as usual. A first attempt never looks, also when
+    an earlier queued run's tag already contains its commit.
 
     When a release was asked for and none was cut, the reason is shown as a
     ``::warning::`` annotation and a job summary line (``summary_fn``, default
@@ -563,26 +618,34 @@ def tag_on_merge(
             else:
                 due.append((package, flag))
         if rerun:
-            formats = {package.name: package.tag_format for package, _ in due}
-            done = _finish_released(formats, pr, client, summary_fn)
-            due = [(package, flag) for package, flag in due if package.name not in done]
+            left = _finish_released(due, pr, client, run_id, summary_fn)
+            due = [(package, flag) for package, flag in due if left.get(package.name, flag)]
         for package, flag in due:
             rc = package_release_fn(package, flag, pr)
             if rc:
                 return rc
         return 0
 
+    flag = decision.flag
     if rerun:
-        tag_format = release_tag_format(release_settings(config_file))
-        if _finish_released({"": tag_format}, pr, client, summary_fn):
-            return 0
+        settings = release_settings(config_file)
+        settings["tag_format"] = release_tag_format(settings)
+        repository = Package(name="", path="", overrides=settings, changelog_file="")
+        asked = package_flag(flag, pr.title, repository)
+        left = _finish_released([(repository, asked)], pr, client, run_id, summary_fn)
+        if "" in left:
+            # Forced under release-auto too: semantic-release finds no commit to release
+            # when a tag contains them all.
+            flag = left[""]
+            if flag is None:
+                return 0
 
-    print(f"Releasing (label={decision.label}, flag={decision.flag or 'auto'}) …")
+    print(f"Releasing (label={decision.label}, flag={flag or 'auto'}) …")
     tags_before = _tags_or_error()
-    rc = release_fn(decision.flag)
+    rc = release_fn(flag)
     if rc == 0:
         _warn_if_nothing_released(
-            tags_before, pr, decision.flag or "", config_file=config_file, summary_fn=summary_fn
+            tags_before, pr, flag or "", config_file=config_file, summary_fn=summary_fn
         )
     return rc
 
