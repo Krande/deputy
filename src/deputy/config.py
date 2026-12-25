@@ -100,13 +100,25 @@ def deep_merge(base: dict, over: dict) -> dict:
     return out
 
 
+class ConfigError(ValueError):
+    """The configuration deputy was pointed at cannot be used; the message is for a person."""
+
+
 def load_config(path: str | None = None) -> dict:
-    """Load deputy.toml. Order: explicit ``path`` arg, ``$DEPUTY_TOML``, then
-    ``./deputy.toml``. Returns ``{}`` when no file is found — deputy runs fine on
-    built-in defaults alone."""
-    candidate = path or os.environ.get("DEPUTY_TOML") or DEFAULT_CONFIG_FILE
-    p = Path(candidate)
+    """Load deputy.toml. Order: explicit ``path`` arg (``--config``), ``$DEPUTY_TOML``,
+    then ``./deputy.toml``; an empty value counts as unset.
+
+    Returns ``{}`` when there is no file at the default place — deputy runs fine on
+    built-in defaults alone. A path somebody named is different: going on without it
+    would run on defaults they did not ask for, so that raises :class:`ConfigError`.
+    """
+    env = os.environ.get("DEPUTY_TOML")
+    p = Path(path or env or DEFAULT_CONFIG_FILE)
     if not p.is_file():
+        if path or env:
+            raise ConfigError(
+                f"no config file at {str(p)!r} (from {'--config' if path else 'DEPUTY_TOML'})"
+            )
         return {}
     with p.open("rb") as fh:
         return tomllib.load(fh)

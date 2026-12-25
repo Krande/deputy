@@ -37,11 +37,15 @@ permissions:
   contents: write
   pull-requests: read
 
-# One release at a time, and never cancel one: a queued run for a later merge
-# must still get its turn.
+# One release at a time, and never cancel one: each merge's run reads its own PR's
+# release label, so every queued run has to get its turn. `queue: max` is what
+# keeps them (up to 100 pending). The default queue holds a single pending run,
+# and `cancel-in-progress: false` only protects the running one: a third merge
+# would cancel the second one's pending run.
 concurrency:
   group: release-main
   cancel-in-progress: false
+  queue: max
 
 jobs:
   tag:

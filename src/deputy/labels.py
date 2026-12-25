@@ -16,6 +16,10 @@ RELEASE_FORCE_FLAG: dict[str, str | None] = {
     "release-major": "--major",
 }
 
+#: Labels starting like this are deputy's. One it does not know is a mistake
+#: (``release-skipp``), never a label of the repository's own.
+RESERVED_PREFIX = "release-"
+
 # Label name -> hex colour. Used to (re)create the label palette on the repo.
 LABEL_PALETTE: dict[str, str] = {
     "release-skip": "b3b3b3",
@@ -53,6 +57,9 @@ class BumpDecision:
     # The default label that lost to an explicit one and should come off the PR
     # (see `decide_bump`). None whenever nothing was superseded.
     superseded_default: str | None = None
+    # Labels that start with "release-" but are none of the known ones. They decide
+    # nothing; the review fails on them and tag-on-merge warns.
+    unknown: tuple[str, ...] = ()
 
     @property
     def reason(self) -> str:
@@ -88,6 +95,9 @@ def decide_bump(labels: list[str], default_label: str = DEFAULT_LABEL) -> BumpDe
     version. Only the repo's own default is ever dropped, and only when a single
     explicit label is there to replace it.
 
+    An unknown ``release-*`` label takes no part in the decision, it is only reported
+    in ``unknown``.
+
     Caveat, stated plainly: a label set carries no author, so a PR labelled with
     the default *by hand* is indistinguishable from one deputy defaulted, and
     this rule will drop it too. That is the intended trade — the label deputy
@@ -95,6 +105,11 @@ def decide_bump(labels: list[str], default_label: str = DEFAULT_LABEL) -> BumpDe
     a resolution, not a proof.
     """
     present = tuple(label for label in labels if label in RELEASE_FORCE_FLAG)
+    unknown = tuple(
+        label
+        for label in labels
+        if label.startswith(RESERVED_PREFIX) and label not in RELEASE_FORCE_FLAG
+    )
     if not present:
         present = (default_label,)
 
@@ -105,7 +120,7 @@ def decide_bump(labels: list[str], default_label: str = DEFAULT_LABEL) -> BumpDe
         effective = tuple(label for label in present if label != default_label)
 
     if len(effective) > 1:
-        return BumpDecision(False, None, effective[0], present, True)
+        return BumpDecision(False, None, effective[0], present, True, unknown=unknown)
     label = effective[0]
     flag = RELEASE_FORCE_FLAG[label]
-    return BumpDecision(flag is not None, flag, label, present, False, superseded)
+    return BumpDecision(flag is not None, flag, label, present, False, superseded, unknown)

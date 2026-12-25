@@ -29,6 +29,7 @@ class FakeGitHubClient:
         # [[release.packages]]: files per PR, and the Releases deputy created.
         self.pr_files: dict[int, list[str]] = {}
         self.created_releases: list[tuple[str, str, str]] = []
+        self.release_options: list[dict] = []
         # tag-on-merge on push: commit sha -> REST pull-request objects, and
         # every sha looked up (so a test can tell the guard made no API call).
         self.commit_pulls: dict[str, list[dict]] = {}
@@ -135,8 +136,14 @@ class FakeGitHubClient:
     def list_pr_files(self, number: int) -> list[str]:
         return list(self.pr_files.get(number, []))
 
-    def create_release(self, tag: str, name: str, body: str) -> None:
+    def create_release(
+        self, tag: str, name: str, body: str, *, prerelease: bool = False, latest: bool = True
+    ) -> None:
         self.created_releases.append((tag, name, body))
+        self.release_options.append({"prerelease": prerelease, "latest": latest})
+
+    def has_release(self, tag: str) -> bool:
+        return any(created[0] == tag for created in self.created_releases)
 
     # ── tag-on-merge on push ─────────────────────────────────────────────────
     def list_commit_pulls(self, sha: str) -> list[dict]:

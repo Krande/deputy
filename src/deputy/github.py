@@ -15,6 +15,8 @@ import urllib.request
 from dataclasses import dataclass
 from typing import Protocol
 
+from .redirects import open_url
+
 
 @dataclass
 class Comment:
@@ -79,7 +81,11 @@ class GitHubClient(Protocol):
     def read_file(self, repo: str, path: str, ref: str) -> str | None: ...
     # [[release.packages]]: which files a PR touches, and a Release per package tag.
     def list_pr_files(self, number: int) -> list[str]: ...
-    def create_release(self, tag: str, name: str, body: str) -> None: ...
+    def create_release(
+        self, tag: str, name: str, body: str, *, prerelease: bool = False, latest: bool = True
+    ) -> None: ...
+    # tag-on-merge re-run: was the Release of an existing tag ever created?
+    def has_release(self, tag: str) -> bool: ...
     # tag-on-merge on `push`: the PR(s) a commit belongs to (raw REST objects).
     def list_commit_pulls(self, sha: str) -> list[dict]: ...
 
@@ -105,7 +111,7 @@ class RestGitHubClient:
         if data is not None:
             req.add_header("Content-Type", "application/json")
         try:
-            with urllib.request.urlopen(req) as resp:
+            with open_url(req) as resp:
                 raw = resp.read()
         except urllib.error.HTTPError as exc:
             # GitHub says WHY in the body, and a bare HTTPError throws it away.
@@ -187,22 +193,49 @@ class RestGitHubClient:
                 raise
 
     def list_pr_files(self, number: int) -> list[str]:
-        """Paths of the files a PR changes (paginated; GitHub caps the list at 3000)."""
+        """Paths of the files a PR changes (paginated; GitHub caps the list at 3000).
+
+        A renamed file counts under both its paths: it changed the place it left too.
+        """
         files: list[str] = []
         page = 1
         while True:
             batch = self._request("GET", f"/pulls/{number}/files?per_page=100&page={page}")
             if not batch:
                 break
-            files.extend(f["filename"] for f in batch)
+            for f in batch:
+                files.append(f["filename"])
+                if f.get("status") == "renamed" and f.get("previous_filename"):
+                    files.append(f["previous_filename"])
             if len(batch) < 100:
                 break
             page += 1
         return files
 
-    def create_release(self, tag: str, name: str, body: str) -> None:
-        """Publish a GitHub Release for an existing ``tag``."""
-        self._request("POST", "/releases", {"tag_name": tag, "name": name, "body": body})
+    def create_release(
+        self, tag: str, name: str, body: str, *, prerelease: bool = False, latest: bool = True
+    ) -> None:
+        """Publish a GitHub Release for an existing ``tag``.
+
+        GitHub marks a new Release as the latest one whatever its version is, so a
+        Release made afterwards for an older tag has to say ``latest=False``.
+        """
+        payload: dict = {"tag_name": tag, "name": name, "body": body}
+        if prerelease:
+            payload["prerelease"] = True
+        if not latest:
+            payload["make_latest"] = "false"
+        self._request("POST", "/releases", payload)
+
+    def has_release(self, tag: str) -> bool:
+        """Whether ``tag`` has a published Release. Any error but a 404 raises."""
+        try:
+            self._request("GET", f"/releases/tags/{urllib.parse.quote(tag)}")
+        except GitHubError as exc:
+            if exc.status == 404:
+                return False
+            raise
+        return True
 
     def list_commit_pulls(self, sha: str) -> list[dict]:
         """The pull requests associated with commit ``sha`` (``/commits/{sha}/pulls``).
@@ -275,7 +308,7 @@ class RestGitHubClient:
         req = urllib.request.Request(url)
         if self._token:
             req.add_header("Authorization", f"Bearer {self._token}")
-        with urllib.request.urlopen(req) as resp:
+        with open_url(req) as resp:
             return resp.read().decode("utf-8")
 
     def list_tags(self, repo: str) -> list[str]:

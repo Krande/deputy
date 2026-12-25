@@ -143,11 +143,11 @@ def test_changed_files_diffs_the_merge_commit_against_its_first_parent():
     def runner(cmd, **kw):
         calls.append(cmd)
         return subprocess.CompletedProcess(
-            cmd, 0, stdout="app/a.py\n\nplugins/plugin/b.py\n", stderr=""
+            cmd, 0, stdout="app/a.py\0plugins/plugin/b.py\0", stderr=""
         )
 
     assert changed_files("abc123", runner) == ["app/a.py", "plugins/plugin/b.py"]
-    assert calls == [["git", "diff", "--name-only", "abc123^1", "abc123"]]
+    assert calls == [["git", "diff", "--no-renames", "--name-only", "-z", "abc123^1", "abc123"]]
 
 
 def test_changed_files_raises_rather_than_reporting_nothing():

@@ -23,8 +23,10 @@ pytest without a network or a repository.
 
 from __future__ import annotations
 
+import http.client
 import os
 import pathlib
+import re
 import subprocess
 import tempfile
 from collections.abc import Callable, Sequence
@@ -72,6 +74,17 @@ OUTPUT_TAIL_CHARS = 6000
 
 Log = Callable[[str], None]
 RunCmd = Callable[[str, str, dict[str, str]], tuple[int, str]]
+
+
+#: What reading an upstream, the checkout or git can fail with. Each belongs to the
+#: target it happened to, and must not keep the others from running.
+IO_ERRORS = (
+    GitHubError,
+    AvailabilityError,
+    subprocess.CalledProcessError,
+    http.client.HTTPException,
+    OSError,
+)
 
 
 class ResolveError(Exception):
@@ -275,7 +288,39 @@ def git_restore(repo_dir: str, paths: Sequence[str]) -> None:
             capture_output=True,
         )
         if res.returncode != 0:
+            # A failed commit may have left it staged, for the next commit to include.
+            subprocess.run(
+                ["git", "-C", repo_dir, "reset", "-q", "HEAD", "--", path],
+                check=False,
+                capture_output=True,
+            )
             pathlib.Path(repo_dir, path).unlink(missing_ok=True)
+
+
+def uncommitted_copies(repo_dir: str, paths: Sequence[str]) -> dict[str, bytes]:
+    """The content of those ``paths`` that HEAD could not give back.
+
+    Taken before a rewrite: :func:`git_restore` returns a file to HEAD, which would
+    lose edits nobody committed, and deletes a file git does not track.
+    """
+    copies: dict[str, bytes] = {}
+    for path in paths:
+        committed = all(
+            subprocess.run(
+                ["git", "-C", repo_dir, *check, "--", path], check=False, capture_output=True
+            ).returncode
+            == 0
+            for check in (("ls-files", "--error-unmatch"), ("diff", "--quiet", "HEAD"))
+        )
+        full = pathlib.Path(repo_dir, path)
+        if not committed and full.is_file():
+            copies[path] = full.read_bytes()
+    return copies
+
+
+def put_back(repo_dir: str, copies: dict[str, bytes]) -> None:
+    for path, content in copies.items():
+        pathlib.Path(repo_dir, path).write_bytes(content)
 
 
 def _tail(text: str) -> str:
@@ -373,10 +418,10 @@ class ReleaseWatchEngine:
         except ResolveError as exc:
             result.status = "error"
             result.notes.append(str(exc))
-        except (KeyError, ValueError) as exc:
+        except (KeyError, ValueError, re.error) as exc:
             result.status = "error"
             result.notes.append(f"config: {exc.args[0] if exc.args else exc}")
-        except (GitHubError, AvailabilityError) as exc:
+        except IO_ERRORS as exc:
             result.status = "error"
             result.notes.append(str(exc))
         finally:
@@ -644,25 +689,33 @@ class ReleaseWatchEngine:
             self.log(f"[{unit.name}] would bump on {unit.branch}: {res.title} (dry-run)")
             return res
 
-        baseline = self.changed_files(self.repo_dir)
+        baseline: set[str] | None = None
+        copies: dict[str, bytes] = {}
         try:
+            copies = uncommitted_copies(self.repo_dir, rewritten)
+            baseline = self.changed_files(self.repo_dir)
             self._rewrite(unit, moving)
             self._run_commands(unit, res)
-        except ResolveError as exc:
+            extra = sorted(self.changed_files(self.repo_dir) - baseline - set(rewritten))
+        except (ResolveError, ValueError, *IO_ERRORS) as exc:
             res.status, res.error = "error", str(exc)
             self.log(f"[{unit.name}] error: {res.error}")
-            if self.mode == MODE_PUSH:
+            if self.mode == MODE_PUSH and baseline is not None:
                 # Leave nothing behind for the next unit's branch to pick up.
                 touched = set(rewritten) | (self.changed_files(self.repo_dir) - baseline)
                 self.restore(self.repo_dir, sorted(touched))
+                put_back(self.repo_dir, copies)
             return res
-        extra = sorted(self.changed_files(self.repo_dir) - baseline - set(rewritten))
         res.files = rewritten + extra
 
         if self.mode == MODE_NO_COMMIT:
             self.log(f"[{unit.name}] applied, not committed (--no-commit)")
             return res
         self._publish(res)
+        if res.status == "error":
+            # A commit that failed leaves the changes staged in the checkout.
+            self.restore(self.repo_dir, sorted(res.files))
+            put_back(self.repo_dir, copies)
         return res
 
     @staticmethod
@@ -729,7 +782,7 @@ class ReleaseWatchEngine:
                 labels=unit.labels,
                 label_on_update=unit.label_on_update,
             )
-        except (subprocess.CalledProcessError, GitHubError) as exc:
+        except (ValueError, *IO_ERRORS) as exc:
             res.status, res.error = "error", f"publishing failed: {exc}"
             self.log(f"[{unit.name}] {res.error}")
             return
@@ -895,7 +948,7 @@ def publish_report(
                 labels=list(u["labels"]),
                 label_on_update=bool(u.get("label_on_update", True)),
             )
-        except (subprocess.CalledProcessError, GitHubError) as exc:
+        except (ValueError, *IO_ERRORS) as exc:
             u["status"], u["error"] = "error", f"publishing failed: {exc}"
             log(f"[{u['name']}] {u['error']}")
             continue

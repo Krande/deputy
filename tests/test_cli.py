@@ -170,5 +170,7 @@ def test_tag_on_merge_unconfigured_defaults_to_auto(monkeypatch, tmp_path):
     monkeypatch.setattr(cli, "read_event", lambda: {"pull_request": {}})
     calls = []
     monkeypatch.setattr(cli, "tag_on_merge", lambda *a, **kw: calls.append(kw) or 0)
-    assert cli.main(["tag-on-merge", "--config", str(tmp_path / "none.toml")]) == 0
+    monkeypatch.delenv("DEPUTY_TOML", raising=False)
+    monkeypatch.chdir(tmp_path)  # no deputy.toml at the default place
+    assert cli.main(["tag-on-merge"]) == 0
     assert calls[0]["default_label"] == "release-auto"

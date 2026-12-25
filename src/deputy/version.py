@@ -162,6 +162,10 @@ def planned_version(
     return version
 
 
+#: The PR comment's bullet when there is no answer, as opposed to "no release".
+UNKNOWN_VERSION_LINE = " * ℹ️ Could not determine the next version"
+
+
 def version_line_for(
     decision: BumpDecision, config_file: str, runner: Runner = _default_noop_runner
 ) -> str:
@@ -183,7 +187,7 @@ def version_line_for(
     # Neither: semantic-release could not be asked. Say so rather than claim
     # there is nothing to release — the two look identical from here, and only
     # one of them is a fact about the PR.
-    return " * ℹ️ Could not determine the next version"
+    return UNKNOWN_VERSION_LINE
 
 
 def _default_release_runner(cmd: Sequence[str]) -> subprocess.CompletedProcess:
@@ -288,7 +292,12 @@ def package_version_lines(
         return " * ✅ Skipping release (no package changed)"
     lines = []
     for package in touched:
-        flag = package_flag(decision.flag, title, package)
+        try:
+            flag = package_flag(decision.flag, title, package)
+        except Exception as exc:  # best-effort, like the version below
+            print(f"deputy: {package.name}: {exc}")
+            lines.append(f" * ℹ️ {package.name}: could not determine the next version")
+            continue
         if flag is None:
             lines.append(
                 f" * ✅ {package.name}: skipping release (nothing releasable in the title)"

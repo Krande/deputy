@@ -6,8 +6,10 @@ import tomllib
 
 import pytest
 
+from deputy import cli
 from deputy.config import (
     RELEASE_DEFAULTS,
+    ConfigError,
     compose_image,
     deep_merge,
     fill_template,
@@ -78,8 +80,45 @@ def test_deep_merge_recurses_and_replaces():
     }
 
 
-def test_load_config_missing_returns_empty():
-    assert load_config("does/not/exist.toml") == {}
+@pytest.fixture
+def no_deputy_toml(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("DEPUTY_TOML", raising=False)
+    return tmp_path
+
+
+@pytest.mark.parametrize("env", [None, ""])
+def test_load_config_without_a_file_at_the_default_place_is_empty(no_deputy_toml, monkeypatch, env):
+    if env is not None:
+        monkeypatch.setenv("DEPUTY_TOML", env)
+    assert load_config() == {}
+
+
+def test_load_config_rejects_a_missing_file_that_was_named(no_deputy_toml, monkeypatch):
+    with pytest.raises(ConfigError, match=r"'absent\.toml' \(from --config\)"):
+        load_config("absent.toml")
+    monkeypatch.setenv("DEPUTY_TOML", str(no_deputy_toml))  # a directory is no file
+    with pytest.raises(ConfigError, match=r"\(from DEPUTY_TOML\)"):
+        load_config()
+
+
+@pytest.mark.parametrize(
+    "command", ["pr-review", "tag-on-merge", "gitops-update", "release-watch --all"]
+)
+@pytest.mark.parametrize("source", ["--config", "DEPUTY_TOML"])
+def test_every_command_stops_on_a_missing_config(
+    no_deputy_toml, monkeypatch, capsys, command, source
+):
+    argv = command.split()
+    if source == "--config":
+        argv += ["--config", "absent.toml"]
+    else:
+        monkeypatch.setenv("DEPUTY_TOML", "absent.toml")
+    with pytest.raises(SystemExit) as stopped:
+        cli.main(argv)
+    assert stopped.value.code == 2
+    err = capsys.readouterr().err
+    assert err == f"deputy: error: no config file at 'absent.toml' (from {source})\n"
 
 
 def test_load_config_reads_tables(tmp_path):
