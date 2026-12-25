@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import functools
 import re
+from collections.abc import Iterable
 
 # Defaults a target may override in deputy.toml.
 DEFAULT_BRANCH_PREFIX = "deputy/release-watch"
@@ -119,17 +120,35 @@ def is_newer(candidate: str, current: str) -> bool:
     return compare_versions(candidate, current) > 0
 
 
-def pick_latest_tag(tags: list[str]) -> str | None:
-    """Return the highest semver-valid tag from ``tags`` (junk tags skipped)."""
+def is_prerelease(version: str | None) -> bool:
+    """True for a version with a ``-prerelease`` part; False for anything unparseable."""
+    parsed = parse_version(version)
+    return parsed is not None and parsed[3] is not None
+
+
+def pick_latest_tag(tags: Iterable[str], pinned: str | None = None) -> str | None:
+    """Return the highest semver-valid tag from ``tags`` (junk tags skipped).
+
+    Pre-releases count only when ``pinned``, the version now in use, is one itself:
+    a stable pin never moves to a release candidate that happens to be the highest tag.
+    """
+    prereleases = is_prerelease(pinned)
     best_parsed: tuple[int, int, int, str | None] | None = None
     best_raw: str | None = None
     for tag in tags:
         parsed = parse_version(tag)
-        if parsed is None:
+        if parsed is None or (parsed[3] is not None and not prereleases):
             continue
         if best_parsed is None or _cmp_parsed(parsed, best_parsed) > 0:
             best_parsed, best_raw = parsed, tag
     return best_raw
+
+
+def none_found(what: str, pinned: str | None) -> str:
+    """The reason to report when :func:`pick_latest_tag` found nothing for ``pinned``."""
+    if is_prerelease(pinned):
+        return what
+    return f"{what} (pre-releases are skipped: the current pin is not one)"
 
 
 def target_files(target: dict) -> list[str]:
@@ -181,20 +200,27 @@ def find_pinned(text: str, pattern: str) -> str | None:
     return m.group(1) if m.groups() else m.group(0)
 
 
-def replace_pinned(text: str, pattern: str, new_version: str) -> tuple[str, int]:
+def replace_pinned(
+    text: str, pattern: str, new_version: str, *, only_older: bool = False
+) -> tuple[str, int]:
     """Rewrite the pinned version in ``text`` to ``new_version``.
 
     Replaces only capture group 1's span for each match (or the whole match when
     the pattern has no group), preserving everything around it. Returns
     ``(new_text, count)`` where ``count`` is the number of replacements.
+
+    With ``only_older``, a match already on ``new_version`` or a newer one keeps its
+    text and is not counted, so a bump never lowers a pin.
     """
     rx = re.compile(pattern)
     count = 0
 
     def _sub(m: re.Match[str]) -> str:
         nonlocal count
-        count += 1
         whole = m.group(0)
+        if only_older and not is_newer(new_version, m.group(1) if m.groups() else whole):
+            return whole
+        count += 1
         if not m.groups():
             return new_version
         # Splice new_version into group 1's span, relative to the whole match.
@@ -241,15 +267,24 @@ def split_image_ref(ref: str) -> tuple[str, str | None]:
     return name, None
 
 
-def release_pin(image_ref: str, release_image: str) -> str | None:
+def release_pin(
+    image_ref: str, release_image: str, tag_template: str = DEFAULT_TAG_TEMPLATE
+) -> str | None:
     """The version ``image_ref`` pins, when it is ``release_image`` on a version tag.
 
     ``None`` means the container is not on a release of that image: another
     repository or registry (a development build, say), or a tag that is not a
     version, such as ``latest`` or ``sha-abc1234``.
+
+    What ``tag_template`` writes after the version (``{version}-slim``) is taken off
+    first: ``2.0.0-slim`` is version 2.0.0, not a pre-release of it. A tag without
+    that suffix is read as it stands, so its absence alone never makes a bump.
     """
     repo, tag = split_image_ref(image_ref)
-    if repo != release_image or tag is None or parse_version(tag) is None:
+    if repo != release_image or tag is None:
+        return None
+    tag = tag.removesuffix(tag_template.partition("{version}")[2])
+    if parse_version(tag) is None:
         return None
     return normalize_version(tag)
 
