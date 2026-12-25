@@ -13,7 +13,7 @@ import pytest
 
 from deputy.availability import HttpAvailability
 from deputy.github import RestGitHubClient
-from deputy.redirects import _origin
+from deputy.redirects import origin
 
 
 class _Server(http.server.ThreadingHTTPServer):
@@ -93,7 +93,7 @@ def test_the_token_does_not_come_back_with_a_later_hop(servers):
     assert api.seen[-1] == ("GET", "/final", None)
 
 
-def test_download_url_gets_the_token_but_its_redirect_target_does_not(servers):
+def test_a_download_url_on_another_origin_never_gets_the_token(servers):
     api, other = servers
     contents = "/repos/owner/lib/contents/big.txt"
     api.bodies[contents] = json.dumps(
@@ -103,8 +103,7 @@ def test_download_url_gets_the_token_but_its_redirect_target_does_not(servers):
     api.bodies["/storage/big.txt"] = b"text"
     client = RestGitHubClient("tok", "owner/repo", api=api.url)
     assert client.read_file("owner/lib", "big.txt", "v1.0.0") == "text"
-    # The download_url itself is sent the token, even on another host.
-    assert other.seen == [("GET", "/raw/big.txt", AUTH)]
+    assert other.seen == [("GET", "/raw/big.txt", None)]
     assert api.seen == [("GET", contents, AUTH), ("GET", "/storage/big.txt", None)]
 
 
@@ -122,8 +121,8 @@ def test_an_availability_read_keeps_the_token_on_its_origin(servers, method):
 
 
 def test_origins_compare_by_scheme_host_and_effective_port():
-    same = _origin("https://API.example.com/a")
-    assert same == _origin("https://api.example.com:443/b")
-    assert same != _origin("http://api.example.com/a")
-    assert same != _origin("https://api.example.com:8443/a")
-    assert same != _origin("https://cdn.example.com/a")
+    same = origin("https://API.example.com/a")
+    assert same == origin("https://api.example.com:443/b")
+    assert same != origin("http://api.example.com/a")
+    assert same != origin("https://api.example.com:8443/a")
+    assert same != origin("https://cdn.example.com/a")

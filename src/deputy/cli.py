@@ -24,7 +24,7 @@ Env used:
     GH_TOKEN            REST auth for tag-on-merge (the pushed commit's PR, Releases)
     GH_TOKEN            REST auth for release-watch (bump PRs; also the upstream
                         lookup unless DEPUTY_UPSTREAM_API_URL is set)
-    DEPUTY_API_URL      REST base of the forge hosting the release-watch PRs
+    DEPUTY_API_URL      REST base of the forge hosting GITHUB_REPOSITORY
                         (default: GITHUB_API_URL, else https://api.github.com)
     DEPUTY_UPSTREAM_API_URL  REST base to look upstream releases up on, when that
                         is another forge than the PRs (e.g. GitHub from Forgejo)
@@ -74,7 +74,7 @@ from .config import (
     write_release_config,
 )
 from .flows import create_sshkey, gitops_update, pr_review, release_watch, tag_on_merge
-from .github import RestGitHubClient
+from .github import GitHubError, RestGitHubClient
 from .packages import release_packages
 from .release_watch import parse_pin_args
 from .release_watch_plan import (
@@ -107,18 +107,23 @@ def _marker(cfg: dict) -> str:
 
 def cmd_pr_review(args: argparse.Namespace) -> int:
     cfg = load_config(args.config)
-    client = RestGitHubClient(os.environ["GITHUB_TOKEN"], os.environ["GITHUB_REPOSITORY"])
+    client = _consumer_client(os.environ["GITHUB_TOKEN"], os.environ["GITHUB_REPOSITORY"])
     event = read_event()
-    return pr_review(
-        event,
-        client,
-        has_source_key=os.environ.get("HAS_SOURCE_KEY") == "true",
-        secrets_withheld_from=secrets_withheld_from(event),
-        marker=_marker(cfg),
-        config_file=_release_config_path(cfg),
-        default_label=resolve_default_label(cfg),
-        packages=release_packages(cfg),
-    )
+    try:
+        return pr_review(
+            event,
+            client,
+            has_source_key=os.environ.get("HAS_SOURCE_KEY") == "true",
+            secrets_withheld_from=secrets_withheld_from(event),
+            marker=_marker(cfg),
+            config_file=_release_config_path(cfg),
+            default_label=resolve_default_label(cfg),
+            packages=release_packages(cfg),
+        )
+    except GitHubError as exc:
+        hint = " (the API does not accept GITHUB_TOKEN)" if exc.status == 401 else ""
+        print(f"deputy: error: {exc}{hint}", file=sys.stderr)
+        return 1
 
 
 def cmd_tag_on_merge(args: argparse.Namespace) -> int:
@@ -131,7 +136,7 @@ def cmd_tag_on_merge(args: argparse.Namespace) -> int:
     # pull_request_target run without packages needs neither.
     if packages or is_push_event(event):
         token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN", "")
-        client = RestGitHubClient(token, os.environ["GITHUB_REPOSITORY"], api=_consumer_api())
+        client = _consumer_client(token, os.environ["GITHUB_REPOSITORY"])
     return tag_on_merge(
         event,
         config_file=_release_config_path(cfg),
@@ -201,7 +206,7 @@ def cmd_release_watch(args: argparse.Namespace) -> int:
     log = (lambda msg: print(msg, file=sys.stderr)) if args.json else print
 
     consumer_repo = os.environ.get("GITHUB_REPOSITORY", "")
-    client = RestGitHubClient(os.environ.get("GH_TOKEN", ""), consumer_repo, api=_consumer_api())
+    client = _consumer_client(os.environ.get("GH_TOKEN", ""), consumer_repo)
 
     if args.publish:
         if args.all or args.target or args.group or args.pin:
@@ -316,6 +321,11 @@ def _consumer_api() -> str:
         or os.environ.get("GITHUB_API_URL")
         or "https://api.github.com"
     )
+
+
+def _consumer_client(token: str, repo: str) -> RestGitHubClient:
+    """The client for the consumer repo, the same for every command but its token."""
+    return RestGitHubClient(token, repo, _consumer_api())
 
 
 def _bump_one(args: argparse.Namespace, cfg: dict, target: dict | None) -> int:

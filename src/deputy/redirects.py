@@ -13,7 +13,7 @@ import urllib.request
 _DEFAULT_PORTS = {"http": 80, "https": 443}
 
 
-def _origin(url: str) -> tuple[str, str | None, int | None]:
+def origin(url: str) -> tuple[str, str | None, int | None]:
     """``(scheme, host, port)``, with the scheme's default port filled in."""
     parts = urllib.parse.urlsplit(url)
     return parts.scheme, parts.hostname, parts.port or _DEFAULT_PORTS.get(parts.scheme)
@@ -22,7 +22,7 @@ def _origin(url: str) -> tuple[str, str | None, int | None]:
 class _SameOriginAuthorization(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         new = super().redirect_request(req, fp, code, msg, headers, newurl)
-        if new is not None and _origin(new.full_url) != _origin(req.full_url):
+        if new is not None and origin(new.full_url) != origin(req.full_url):
             new.remove_header("Authorization")
         return new
 

@@ -73,10 +73,11 @@ from .version import (
     version_line_for,
 )
 
-#: HTTP statuses that mean "this token may not write here". 403 is what a
+#: The HTTP status that means "this token may not write here". It is what a
 #: read-only GITHUB_TOKEN gets ("Resource not accessible by integration"): a fork
-#: PR under `pull_request`, or a Dependabot PR.
-_READ_ONLY_STATUSES = (401, 403)
+#: PR under `pull_request`, or a Dependabot PR. A 401 is not that: the API does not
+#: accept the token at all.
+_READ_ONLY_STATUS = 403
 
 
 class _PrWriter:
@@ -97,7 +98,7 @@ class _PrWriter:
         try:
             fn(*args)
         except GitHubError as exc:
-            if exc.status not in _READ_ONLY_STATUSES:
+            if exc.status != _READ_ONLY_STATUS:
                 raise
             self.read_only = True
             why = "a fork PR's token is read-only" if self.fork else "the token is read-only"
