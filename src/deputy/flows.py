@@ -50,9 +50,10 @@ from .release_watch import (
     DEFAULT_PR_TITLE,
     DEFAULT_TAG_TEMPLATE,
     MARKER_TEMPLATE,
-    find_pinned,
+    find_all_pinned,
     image_target_containers,
     is_newer,
+    none_found,
     normalize_version,
     oldest_version,
     pick_latest_tag,
@@ -630,16 +631,19 @@ def gitops_update(
     return 0
 
 
-def latest_upstream_version(client: GitHubClient, repo: str) -> str | None:
+def latest_upstream_version(
+    client: GitHubClient, repo: str, pinned: str | None = None
+) -> str | None:
     """Latest upstream version: the newest GitHub Release, else newest semver tag.
 
     Returns the raw tag string (e.g. ``"v1.2.3"``) or None when the upstream repo
-    has neither a release nor a semver-shaped tag.
+    has neither a release nor a semver-shaped tag. Among tags, a pre-release counts
+    only when ``pinned`` is one; what the forge calls the latest release always does.
     """
     release = client.latest_release(repo)
     if release is not None:
         return release.tag_name
-    return pick_latest_tag(client.list_tags(repo))
+    return pick_latest_tag(client.list_tags(repo), pinned)
 
 
 class _TargetWrites:
@@ -771,31 +775,33 @@ def _watch_one(
     files = target_files(target)
     pattern = target["pattern"]
 
-    latest = latest_upstream_version(upstream_client, upstream)
-    if latest is None:
-        print(f"[{name}] no upstream release or semver tag on {upstream}; skipping")
-        return 0
-
     # Read every file up front: a pattern that misses one of them is a config
     # error, and bailing before the first write keeps a multi-file target from
     # landing a half-done bump.
     texts: dict[str, str] = {}
-    pinned: list[str] = []
+    pinned: list[str] = []  # the oldest match of each file
+    matches: dict[str, int] = {}
     for file in files:
         full = str(pathlib.PurePosixPath(repo_dir) / file)
         text = reader(full)
-        found = find_pinned(text, pattern)
-        if found is None:
+        found = find_all_pinned(text, pattern)
+        if not found:
             print(
                 f"[{name}] pattern did not match anything in {file}; skipping (check the pattern)"
             )
             return 1
         texts[file] = text
-        pinned.append(found)
+        pinned.append(oldest_version(found))
+        matches[file] = len(found)
 
-    # With several files, compare against the oldest pin so a drifted file is
-    # still caught up rather than treated as up to date.
+    # Compare against the oldest pin of all, so a drifted one is still caught up
+    # rather than treated as up to date.
     current = oldest_version(pinned)
+    latest = latest_upstream_version(upstream_client, upstream, current)
+    if latest is None:
+        reason = none_found(f"no upstream release or semver tag on {upstream}", current)
+        print(f"[{name}] {reason}; skipping")
+        return 0
     new_version = normalize_version(latest)
     if not is_newer(new_version, current):
         print(f"[{name}] up to date (pinned {current}, latest {new_version}); nothing to do")
@@ -812,9 +818,16 @@ def _watch_one(
         return 0
 
     for file, was in zip(files, pinned, strict=True):
-        new_text, count = replace_pinned(texts[file], pattern, new_version)
+        new_text, count = replace_pinned(texts[file], pattern, new_version, only_older=True)
+        if count == 0:
+            print(f"[{name}] no pin in {file} is older than {new_version}; left as is")
+            continue
         writer(str(pathlib.PurePosixPath(repo_dir) / file), new_text)
-        print(f"[{name}] patched {count} pin(s) in {file}: {was} -> {new_version}")
+        left = matches[file] - count
+        print(
+            f"[{name}] patched {count} pin(s) in {file}: {was} -> {new_version}"
+            + (f" ({left} not older, left as is)" if left else "")
+        )
     commit_fn(
         repo_dir,
         branch,
@@ -846,18 +859,14 @@ def _watch_image(
     Versions are compared only while every selected container runs a release of
     ``image``. A container on anything else -- a development build from another
     registry, a ``latest`` tag -- has no version to compare, so by default the PR
-    puts it back on the latest release; ``on_other_image = "skip"`` leaves it.
+    puts it back on the latest release; ``on_other_image = "skip"`` leaves it. A
+    container already on that release or a newer one keeps its reference.
     """
     name = target["name"]
     upstream = target["repo"]
     files = target_files(target)
     containers = image_target_containers(target)
     release_image = target["image"]
-
-    latest = latest_upstream_version(upstream_client, upstream)
-    if latest is None:
-        print(f"[{name}] no upstream release or semver tag on {upstream}; skipping")
-        return 0
 
     # Read every file up front, as the pattern path does: a container that cannot
     # be found is a config error, and failing before the first write keeps a
@@ -883,11 +892,18 @@ def _watch_image(
         )
         return 1
 
-    new_version = normalize_version(latest)
-    tag = fill_template(target.get("tag_template", DEFAULT_TAG_TEMPLATE), version=new_version)
-    new_ref = f"{release_image}:{tag}"
-    pins = [release_pin(image, release_image) for _, _, image in running]
+    template = target.get("tag_template", DEFAULT_TAG_TEMPLATE)
+    pins = [release_pin(image, release_image, template) for _, _, image in running]
     released = [pin for pin in pins if pin is not None]
+    pinned = oldest_version(released) if released else None
+    latest = latest_upstream_version(upstream_client, upstream, pinned)
+    if latest is None:
+        reason = none_found(f"no upstream release or semver tag on {upstream}", pinned)
+        print(f"[{name}] {reason}; skipping")
+        return 0
+    new_version = normalize_version(latest)
+    tag = fill_template(template, version=new_version)
+    new_ref = f"{release_image}:{tag}"
     if len(released) < len(pins):
         others = sorted(
             {image for (_, _, image), pin in zip(running, pins, strict=True) if not pin}
@@ -916,8 +932,15 @@ def _watch_image(
         print(f"[{name}] would set {new_ref} (running {current}) on {branch} (dry-run)")
         return 0
 
+    def keep(image: str) -> bool:
+        pin = release_pin(image, release_image, template)
+        return pin is not None and not is_newer(new_version, pin)
+
     for file in files:
-        new_text, count = set_container_images(texts[file], containers, new_ref)
+        new_text, count = set_container_images(texts[file], containers, new_ref, keep=keep)
+        if count == 0:
+            print(f"[{name}] no container image in {file} is older than {new_ref}; left as is")
+            continue
         writer(str(pathlib.PurePosixPath(repo_dir) / file), new_text)
         print(f"[{name}] set {count} container image(s) in {file} to {new_ref}")
     commit_fn(

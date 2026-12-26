@@ -7,7 +7,7 @@ without a repo. The orchestration (read file, write file, commit, push) lives in
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from io import StringIO
 
 from ruamel.yaml import YAML
@@ -120,7 +120,13 @@ def container_images(yaml_text: str, names: Sequence[str]) -> list[tuple[str, st
     return found
 
 
-def set_container_images(yaml_text: str, names: Sequence[str], image: str) -> tuple[str, int]:
+def set_container_images(
+    yaml_text: str,
+    names: Sequence[str],
+    image: str,
+    *,
+    keep: Callable[[str], bool] | None = None,
+) -> tuple[str, int]:
     """Set the whole ``image`` of every container named in ``names`` to ``image``.
 
     The full reference is written -- registry, repository and tag -- whatever the
@@ -128,7 +134,8 @@ def set_container_images(yaml_text: str, names: Sequence[str], image: str) -> tu
     development build, say) is therefore put back on the release image, where a
     tag spliced into the old reference would have produced an image that does not
     exist. Returns ``(patched_text, count)``; raises ``ValueError`` when no
-    container matches, so a renamed container fails loudly.
+    container matches, so a renamed container fails loudly. A container whose
+    current image ``keep`` accepts is left as it is and not counted.
 
     The YAML is parsed only to *locate* each value (ruamel records every value's
     line and column); the new reference is then written over exactly that span of
@@ -141,15 +148,19 @@ def set_container_images(yaml_text: str, names: Sequence[str], image: str) -> tu
     wanted = set(names)
     lines = yaml_text.splitlines(keepends=True)
     spans: list[tuple[int, int, int, str]] = []  # (line, column, old length, quote)
+    matched = False
     for doc in YAML().load_all(yaml_text):
         for container in _named_containers(doc):
             name = container["name"]
             if name not in wanted:
                 continue
+            matched = True
             if "image" not in container:
                 raise ValueError(f"container {name!r} has no image field to set")
-            line, col = container.lc.value("image")
             old = str(container["image"])
+            if keep is not None and keep(old):
+                continue
+            line, col = container.lc.value("image")
             text = lines[line]
             quote = text[col] if text[col : col + 1] in ("'", '"') else ""
             start = col + len(quote)
@@ -161,7 +172,7 @@ def set_container_images(yaml_text: str, names: Sequence[str], image: str) -> tu
                     "scalar deputy can rewrite in place"
                 )
             spans.append((line, col, len(old) + 2 * len(quote), quote))
-    if not spans:
+    if not matched:
         raise ValueError(f"no container named any of {sorted(wanted)} found to patch")
 
     # Right to left, so an earlier span on the same line (a flow mapping) keeps
