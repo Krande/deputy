@@ -226,9 +226,16 @@ def changelog_entry(tag: str, title: str, number: int, url: str | None, today: _
 
 
 def add_changelog_entry(path: Path, entry: str) -> None:
-    """Insert ``entry`` above the previous entries (below a leading ``# `` heading)."""
+    """Insert ``entry`` above the previous entries (below a leading ``# `` heading).
+
+    A tag that has an entry gets no second one: when only the tag's push failed, the
+    commit with the entry is already on the branch.
+    """
     text = path.read_text(encoding="utf-8") if path.is_file() else "# CHANGELOG\n"
     lines = text.splitlines(keepends=True)
+    heading = entry.split()[:2]  # "##" and the tag, without the date
+    if any(line.split()[:2] == heading for line in lines):
+        return
     at = 0
     if lines and lines[0].startswith("# "):
         at = 1
