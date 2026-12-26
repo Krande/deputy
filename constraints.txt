@@ -1,0 +1,98 @@
+# The exact versions the GitHub Action (action.yml) installs deputy with: every
+# runtime dependency, direct and transitive, plus the build backend (hatchling)
+# and what it needs. A given ref of the action therefore always installs the
+# same set, whatever has been released since.
+#
+# Only the action and the CI use this file. The ranges in pyproject.toml are what
+# any other way of installing deputy resolves.
+#
+# Renewing it is a deliberate change, made in a pull request so that the CI tests
+# the new set. Run this from the repository root (bash, with uv installed); it
+# keeps this header, which ends at the first blank line:
+#
+#   { sed '/^$/q' constraints.txt; echo hatchling | uv pip compile --quiet --no-header --universal --python-version 3.12 pyproject.toml -; } > constraints.new && mv constraints.new constraints.txt
+#
+# --universal resolves for every platform and for Python 3.12 and newer at once: a
+# dependency that only some of them need is listed with its marker.
+
+annotated-types==0.8.0
+    # via pydantic
+certifi==2026.11.20
+    # via requests
+charset-normalizer==3.5.3
+    # via requests
+click==8.5.1
+    # via
+    #   click-option-group
+    #   python-semantic-release
+click-option-group==0.5.10
+    # via python-semantic-release
+deprecated==1.3.1
+    # via python-semantic-release
+dotty-dict==1.3.1
+    # via python-semantic-release
+gitdb==4.0.12
+    # via gitpython
+gitpython==3.2.1
+    # via python-semantic-release
+hatchling==1.33.0
+idna==3.22
+    # via requests
+jinja2==3.1.6
+    # via python-semantic-release
+markdown-it-py==4.4.0
+    # via rich
+markupsafe==3.0.4
+    # via jinja2
+mdurl==0.1.2
+    # via markdown-it-py
+packaging==26.4
+    # via hatchling
+pathspec==1.1.1
+    # via hatchling
+pluggy==1.7.0
+    # via hatchling
+pydantic==2.14.4
+    # via python-semantic-release
+pydantic-core==2.50.5
+    # via pydantic
+pygments==2.21.1
+    # via rich
+python-gitlab==8.6.0
+    # via python-semantic-release
+python-semantic-release==10.7.0
+    # via deputy (pyproject.toml)
+requests==2.34.2
+    # via
+    #   python-gitlab
+    #   python-semantic-release
+    #   requests-toolbelt
+requests-toolbelt==1.0.0
+    # via python-gitlab
+rich==15.0.0
+    # via python-semantic-release
+ruamel-yaml==0.19.1
+    # via deputy (pyproject.toml)
+shellingham==1.5.4
+    # via python-semantic-release
+smmap==5.0.3
+    # via gitdb
+tomli-w==1.2.0
+    # via deputy (pyproject.toml)
+tomlkit==0.15.3
+    # via
+    #   hatchling
+    #   python-semantic-release
+trove-classifiers==2026.9.21.13
+    # via hatchling
+typing-extensions==4.16.0
+    # via
+    #   pydantic
+    #   pydantic-core
+    #   typing-inspection
+typing-inspection==0.4.5
+    # via pydantic
+urllib3==2.8.1
+    # via requests
+wrapt==2.5.2
+    # via deprecated

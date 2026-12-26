@@ -18,11 +18,11 @@ description: Run a deputy command (pr-review, tag-on-merge, gitops-update, relea
 # per call site, it is in the field tooling already understands, and the
 # `git+https://` string disappears.
 #
-# NO PACKAGE INDEX IS INVOLVED. `pip install ${{ github.action_path }}` installs
-# from the checkout `uses:` already made, so this needs neither PyPI nor
-# conda-forge -- which is just as well, since the name `deputy` on PyPI belongs
-# to an unrelated project. It is also one less network round-trip than the clone
-# it replaces.
+# DEPUTY ITSELF COMES FROM NO PACKAGE INDEX. pip installs it from the checkout
+# `uses:` already made -- which is just as well, since the name `deputy` on PyPI
+# belongs to an unrelated project. It is also one less network round-trip than
+# the clone it replaces. Its dependencies do come from PyPI, at the versions in
+# constraints.txt.
 #
 # COMPOSITE, NOT DOCKER, and deliberately: a container action runs as root
 # against a workspace owned by another uid, so git refuses with `dubious
@@ -91,9 +91,21 @@ runs:
 
     - name: Install deputy
       shell: bash
-      # From the action's own checkout -- no index, no clone. Pin nothing extra
-      # here: deputy's own dependencies carry whatever semantic-release needs.
-      run: pip install "${{ github.action_path }}"
+      # deputy comes from the action's own checkout; its dependencies come from
+      # PyPI, at the exact versions in constraints.txt, so that one ref of this
+      # action always installs the same set. The CI tests that set.
+      #
+      # The two variables pin the build backend (hatchling), which pip installs
+      # into an isolated environment that `-c` does not reach. Which one does
+      # depends on pip, and pip on the Python version setup-python installs:
+      # PIP_CONSTRAINT before pip 25.3, PIP_BUILD_CONSTRAINT from 25.3 on (an
+      # older pip ignores it). pip splits both at spaces, so an absolute path
+      # could break: hence the working directory and relative paths.
+      working-directory: ${{ github.action_path }}
+      env:
+        PIP_CONSTRAINT: constraints.txt
+        PIP_BUILD_CONSTRAINT: constraints.txt
+      run: pip install -c constraints.txt .
 
     - name: Run deputy ${{ inputs.command }}
       shell: bash

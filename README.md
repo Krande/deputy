@@ -45,11 +45,17 @@ Why this and not `pip install` in a `run:` step:
   `run:` string is invisible to Dependabot's `github-actions` ecosystem, which
   reads `uses:`. It is also easy to bump in one workflow and miss another —
   adacpp ran two different deputies from one commit that way.
-* **No package index.** The action installs from its own checkout, so this
-  needs neither PyPI nor conda-forge.
+* **deputy itself needs no package index.** The action installs it from its own
+  checkout; only its dependencies come from PyPI.
 * `github-token` is set as **both** `GITHUB_TOKEN` and `GH_TOKEN`, because
   `pr-review` reads the first and `tag-on-merge` the second; callers should not
   have to know that.
+
+The action installs deputy with the exact dependency versions in
+`constraints.txt`, so a pinned ref always installs the same tested set;
+dependency updates arrive only with a new deputy version. Other ways of
+installing (pip from git, `pixi global`) resolve the ranges in `pyproject.toml`.
+With pip, add `-c constraints.txt` from a checkout to get the same set.
 
 The action does not check out your repository — add `actions/checkout` before
 it, with whatever `ref`/`fetch-depth` the command needs (`tag-on-merge` needs
@@ -986,7 +992,7 @@ precedence over it:
 
 ```sh
 python -m venv .venv && . .venv/Scripts/activate   # or bin/activate on POSIX
-pip install -e . pytest ruff
+pip install -c constraints.txt -e . pytest ruff
 pytest -q
 ruff format --check src tests && ruff check src tests
 ```
