@@ -45,11 +45,17 @@ Why this and not `pip install` in a `run:` step:
   `run:` string is invisible to Dependabot's `github-actions` ecosystem, which
   reads `uses:`. It is also easy to bump in one workflow and miss another —
   adacpp ran two different deputies from one commit that way.
-* **No package index.** The action installs from its own checkout, so this
-  needs neither PyPI nor conda-forge.
+* **deputy itself needs no package index.** The action installs it from its own
+  checkout; only its dependencies come from PyPI.
 * `github-token` is set as **both** `GITHUB_TOKEN` and `GH_TOKEN`, because
   `pr-review` reads the first and `tag-on-merge` the second; callers should not
   have to know that.
+
+The action installs deputy with the exact dependency versions in
+`constraints.txt`, so a pinned ref always installs the same tested set;
+dependency updates arrive only with a new deputy version. Other ways of
+installing (pip from git, `pixi global`) resolve the ranges in `pyproject.toml`.
+With pip, add `-c constraints.txt` from a checkout to get the same set.
 
 The action does not check out your repository — add `actions/checkout` before
 it, with whatever `ref`/`fetch-depth` the command needs (`tag-on-merge` needs
@@ -301,12 +307,15 @@ deputy release-watch --all --base develop       # PRs target a non-default base 
 Per target deputy:
 
 1. Looks up the upstream repo's **latest GitHub Release**, falling back to its
-   highest **semver tag** when no release is published.
+   highest **semver tag** when no release is published. Pre-release tags
+   (`2.0.0-rc1`) are skipped, unless the version you pin is itself a pre-release:
+   then it moves to the highest version, a newer pre-release or the final one.
 2. Reads the currently-pinned version out of your file via a **regex with one
-   capture group** (group 1 is the version).
+   capture group** (group 1 is the version). Every match in every file of the
+   target counts, and the *oldest* is the current pin.
 3. If upstream is strictly newer (semver compare, leading `v` and pre-releases
-   handled), rewrites **only** the captured span, commits it to a per-target
-   branch (`<branch_prefix>/<name>`), pushes, and opens a PR.
+   handled), rewrites **only** the captured span of each older match, commits it
+   to a per-target branch (`<branch_prefix>/<name>`), pushes, and opens a PR.
 
 It is **idempotent**: the PR is keyed to the per-target head branch, so a later
 run that finds a still-newer release updates the same PR instead of opening a
@@ -324,9 +333,10 @@ contradictory key) still ends the run.
 more than one file, give the target a `files` list instead of `file`: all of
 them are rewritten, committed and opened as **one** PR, so pins that must move
 in lockstep cannot end up split across PRs that merge at different times. If
-the files have drifted apart, the comparison uses the *oldest* pin, so a file
-left behind is still caught up. A file the pattern misses aborts the target
-before anything is written — no half-done bump.
+the pins have drifted apart, within one file or across several, the comparison
+uses the *oldest*, so one left behind is still caught up; a pin already on the
+new version or a newer one is never lowered and keeps its text. A file the
+pattern misses aborts the target before anything is written — no half-done bump.
 
 ```toml
 [[release_watch]]
@@ -360,8 +370,9 @@ pipeline points a container at `registry.example.com/app:sha-abc1234` in the
 meantime, a pattern written for the release registry no longer matches; an image
 target still finds the container by name. While every selected container runs a
 release of `image`, versions are compared as usual. When any runs something else
-there is no version to compare, so the PR puts it back on the latest release —
-set `on_other_image = "skip"` to leave such containers alone until someone moves
+there is no version to compare, so the PR puts it back on the latest release.
+Containers already on that release or a newer one are left as they are.
+Set `on_other_image = "skip"` to leave such containers alone until someone moves
 them back. Containers you do not list (a `wait-for-db` init helper on `busybox`)
 are never touched, and a listed name that matches nothing fails the target before
 anything is written.
@@ -441,7 +452,8 @@ deputy release-watch --all                            # every group + every ungr
 
 - **`locations`** gives each file its own pattern, for a version written in
   several shapes. `file`/`files` + `pattern` remains the one-pattern spelling.
-  Every match counts: the oldest is the current pin, and all are rewritten.
+  Every match counts: the oldest is the current pin, and all older than the new
+  version are rewritten (with `--pin`, all of them).
 - **`follows`** derives a target's version from another target's release: the
   file at the leader's release tag, read with the pattern (capture group 1).
   When the leader is not moving, its *current* release is read instead, so the
@@ -457,8 +469,8 @@ deputy release-watch --all                            # every group + every ungr
   target **waiting**: reported, not an error. In a group it is held at its
   current version while the rest move (`on_waiting = "hold"`, the default), or
   the whole group waits (`on_waiting = "wait"`).
-- **`source = "conda"`** takes the newest (non-prerelease) version on the
-  `available.conda` channel instead of a GitHub release -- for upstreams whose
+- **`source = "conda"`** takes the newest version (pre-releases only when the
+  pin is one) on the `available.conda` channel instead of a GitHub release -- for upstreams whose
   releases the runner cannot read, or where "on the channel" is what released
   means. `repo` is then optional and only used for the release link.
 - **`run`** (on a group, or an ungrouped target) runs each command with `sh` in
@@ -980,7 +992,7 @@ precedence over it:
 
 ```sh
 python -m venv .venv && . .venv/Scripts/activate   # or bin/activate on POSIX
-pip install -e . pytest ruff
+pip install -c constraints.txt -e . pytest ruff
 pytest -q
 ruff format --check src tests && ruff check src tests
 ```
