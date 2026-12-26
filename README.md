@@ -143,8 +143,8 @@ jobs:
 is the PR's merge ref, a detached HEAD the version preview cannot run on. On a
 same-repo PR deputy comments and labels as before. A **fork** PR (and a
 Dependabot PR) gets a read-only `GITHUB_TOKEN`: the first write GitHub refuses
-switches deputy to read-only, the checks still run and still pass or fail the
-job, and the review is written to the job summary instead of a comment. A
+with a 403 switches deputy to read-only, the checks still run and still pass or
+fail the job, and the review is written to the job summary instead of a comment. A
 label-less fork PR is judged as if it carried the default label — the same
 default `tag-on-merge` applies when it merges.
 
