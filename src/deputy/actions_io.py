@@ -129,6 +129,12 @@ def is_rerun(attempt: str | None = None) -> bool:
     return attempt.isdecimal() and int(attempt) > 1
 
 
+def workflow_run_id() -> str | None:
+    """The workflow run's id (``GITHUB_RUN_ID``), which a re-run keeps; None outside Actions."""
+    run_id = os.environ.get("GITHUB_RUN_ID", "")
+    return run_id if run_id.isascii() and run_id.isdecimal() else None
+
+
 def append_step_summary(text: str, path: str | None = None) -> None:
     """Append markdown to the job summary (GITHUB_STEP_SUMMARY). No-op outside Actions."""
     path = path or os.environ.get("GITHUB_STEP_SUMMARY")

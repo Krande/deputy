@@ -36,6 +36,8 @@ Env used:
                         (Dependabot, fork PR) from a repo without SOURCE_KEY
     GITHUB_RUN_ATTEMPT  above 1 on a re-run: tag-on-merge then finishes a release that
                         is already tagged instead of bumping again
+    GITHUB_RUN_ID       named in tag-on-merge's release commits (Deputy-Run-Id), so that
+                        a re-run knows its own release
     HAS_SOURCE_KEY      "true"/"false" — informational SOURCE_KEY presence (pr-review)
     DEPUTY_TOML         path to deputy.toml (default: ./deputy.toml)
     DEPUTY_MARKER       override the sticky-comment marker
@@ -52,8 +54,15 @@ import os
 import pathlib
 import subprocess
 import sys
+from dataclasses import replace
 
-from .actions_io import is_push_event, is_rerun, read_event, secrets_withheld_from
+from .actions_io import (
+    is_push_event,
+    is_rerun,
+    read_event,
+    secrets_withheld_from,
+    workflow_run_id,
+)
 from .availability import HttpAvailability
 from .comment import MARKER
 from .config import (
@@ -71,6 +80,7 @@ from .config import (
     resolve_default_label,
     resolve_image_ref,
     version_json_paths,
+    with_run_id,
     write_release_config,
 )
 from .flows import create_sshkey, gitops_update, pr_review, release_watch, tag_on_merge
@@ -91,14 +101,15 @@ from .release_watch_plan import (
 from .sshkey import DEFAULT_KEY_DIR, STATE_PATH, load_stored_email, save_stored_email
 
 
-def _release_config_path(cfg: dict) -> str:
+def _release_config_path(cfg: dict, run_id: str | None = None) -> str:
     """Path to the semantic-release config for the version calc / tagger.
 
     ``DEPUTY_CONFIG`` (back-compat) points at an existing config file used as-is;
-    otherwise deputy renders one from its defaults plus deputy.toml's [release].
+    otherwise deputy renders one from its defaults plus deputy.toml's [release],
+    with ``run_id`` in the release commit's message.
     """
     explicit = os.environ.get("DEPUTY_CONFIG")
-    return explicit if explicit else write_release_config(cfg.get("release"))
+    return explicit if explicit else write_release_config(with_run_id(cfg.get("release"), run_id))
 
 
 def _marker(cfg: dict) -> str:
@@ -128,7 +139,11 @@ def cmd_pr_review(args: argparse.Namespace) -> int:
 
 def cmd_tag_on_merge(args: argparse.Namespace) -> int:
     cfg = load_config(args.config)
-    packages = release_packages(cfg)
+    run_id = workflow_run_id()
+    packages = [
+        replace(package, overrides=with_run_id(package.overrides, run_id))
+        for package in release_packages(cfg)
+    ]
     event = read_event()
     client = None
     # The client finds a pushed commit's PR (push trigger) and creates the
@@ -139,12 +154,13 @@ def cmd_tag_on_merge(args: argparse.Namespace) -> int:
         client = _consumer_client(token, os.environ["GITHUB_REPOSITORY"])
     return tag_on_merge(
         event,
-        config_file=_release_config_path(cfg),
+        config_file=_release_config_path(cfg, run_id),
         default_label=resolve_default_label(cfg),
         version_json=version_json_paths(cfg),
         packages=packages,
         client=client,
         rerun=is_rerun(),
+        run_id=run_id,
     )
 
 
