@@ -51,6 +51,7 @@ from .release_watch import (
     find_all_pinned,
     find_pinned,
     is_newer,
+    none_found,
     normalize_version,
     oldest_version,
     parse_version,
@@ -503,10 +504,12 @@ class ReleaseWatchEngine:
         else:
             rel = self.upstream.latest_release(repo)
             if rel is None:
-                tag = pick_latest_tag(self.upstream.list_tags(repo))
+                tag = pick_latest_tag(self.upstream.list_tags(repo), r.from_)
                 if tag is None:
                     r.to = r.from_
-                    r.notes.append(f"no upstream release or semver tag on {repo}")
+                    r.notes.append(
+                        none_found(f"no upstream release or semver tag on {repo}", r.from_)
+                    )
                     return None
                 rel = Release(tag)
         r.tag, r.url, r.date = rel.tag_name, rel.url, rel.date
@@ -546,11 +549,10 @@ class ReleaseWatchEngine:
                 raise ResolveError(f"{package} {forced} is not on {table['channel']}")
             candidate = forced
         else:
-            released = [v for v in versions if (p := parse_version(v)) is not None and not p[3]]
-            latest = pick_latest_tag(released)
+            latest = pick_latest_tag(versions, r.from_)
             if latest is None:
                 r.to = r.from_
-                r.notes.append(f"no {package} release on {table['channel']}")
+                r.notes.append(none_found(f"no {package} release on {table['channel']}", r.from_))
                 return None
             candidate = latest
         r.date = versions.get(candidate)
@@ -735,17 +737,23 @@ class ReleaseWatchEngine:
     def _rewrite(self, unit: Unit, moving: list[TargetResult]) -> None:
         # Fresh reads, applied in turn: several targets may share a file.
         texts: dict[str, str] = {}
+        changed: list[str] = []
         for t in moving:
             assert t.to is not None
             for file, pattern in target_locations(self.targets[t.name]):
                 if file not in texts:
                     texts[file] = self.reader(self._path(file))
-                texts[file], count = replace_pinned(texts[file], pattern, t.to)
-                if count == 0:
+                if find_pinned(texts[file], pattern) is None:
                     raise ResolveError(f"{t.name}: pattern no longer matches in {file}")
-        for file, text in texts.items():
-            self.writer(self._path(file), text)
-        self.log(f"[{unit.name}] rewrote {', '.join(texts)}")
+                # A bump never lowers a pin; --pin sets every one, a downgrade included.
+                texts[file], count = replace_pinned(
+                    texts[file], pattern, t.to, only_older=not t.forced
+                )
+                if count and file not in changed:
+                    changed.append(file)
+        for file in changed:
+            self.writer(self._path(file), texts[file])
+        self.log(f"[{unit.name}] rewrote {', '.join(changed)}")
 
     def _run_commands(self, unit: Unit, res: UnitResult) -> None:
         if not unit.run:
