@@ -2,7 +2,8 @@ name: CI
 
 # deputy's own test + lint gate. The whole point of the package is that its CI
 # logic is testable without a live Actions run — so this just installs it and
-# runs pytest + ruff.
+# runs pytest + ruff. It installs with constraints.txt, as action.yml does, so what
+# is tested is the set of versions the action installs.
 
 on:
   push:
@@ -14,17 +15,22 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  test:
+  python:
+    name: Python ${{ matrix.python-version }}
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.12", "3.13", "3.14", "3.15"]
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: ${{ matrix.python-version }}
 
       - name: Install deputy + dev tools
-        run: pip install -e . pytest ruff
+        run: pip install -c constraints.txt -e . pytest ruff
 
       - name: Lint
         run: |
@@ -33,6 +39,22 @@ jobs:
 
       - name: Test
         run: pytest -q
+        env:
+          # Makes tests/test_constraints.py fail, not skip, when an installed
+          # version is not the one in constraints.txt.
+          DEPUTY_INSTALLED_WITH_CONSTRAINTS: "1"
+
+  # One check for the whole matrix, under the fixed name `test`, so that a branch
+  # protection can require it whatever Python versions are listed above. `always()`
+  # because a skipped job counts as a passed check: without it, a failure above
+  # would skip this one.
+  test:
+    needs: python
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Every Python version passed
+        run: test "${{ needs.python.result }}" = success
 
   # The composite action, exercised on a real runner rather than only
   # schema-checked. `uses: ./` resolves it from this checkout, so every PR that
