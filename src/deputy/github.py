@@ -8,14 +8,16 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import http.client
 import json
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Protocol
 
-from .redirects import open_url
+from .redirects import open_url, origin
 
 
 @dataclass
@@ -52,7 +54,8 @@ class GitHubError(RuntimeError):
     `status` carries the HTTP code so callers can tell an expected outcome from
     a real failure. Without it they cannot: _request turns every HTTPError into
     a GitHubError, so an `except urllib.error.HTTPError` in a caller is dead
-    code that never runs.
+    code that never runs. It is None when no complete answer came: a refused
+    connection, a timeout.
     """
 
     def __init__(self, message: str, *, status: int | None = None) -> None:
@@ -91,12 +94,23 @@ class GitHubClient(Protocol):
 
 
 class RestGitHubClient:
-    """Minimal REST client over urllib (no third-party deps)."""
+    """Minimal REST client over urllib (no third-party deps).
 
-    def __init__(self, token: str, repo: str, api: str = "https://api.github.com") -> None:
+    ``timeout`` is how many seconds a request may wait for the server at a time:
+    to connect, and for each piece of the answer.
+    """
+
+    def __init__(
+        self,
+        token: str,
+        repo: str,
+        api: str = "https://api.github.com",
+        timeout: float = 30.0,
+    ) -> None:
         self._token = token
         self._repo = repo
         self._api = api.rstrip("/")
+        self._timeout = timeout
 
     def _request(self, method: str, path: str, body: dict | None = None, repo: str | None = None):
         url = f"{self._api}/repos/{repo or self._repo}{path}"
@@ -110,9 +124,15 @@ class RestGitHubClient:
         req.add_header("X-GitHub-Api-Version", "2022-11-28")
         if data is not None:
             req.add_header("Content-Type", "application/json")
+        raw = self._send(req, url)
+        return json.loads(raw) if raw else None
+
+    def _send(self, req: urllib.request.Request, name: str) -> bytes:
+        """The body of the answer to ``req``; any failure is a GitHubError about ``name``."""
+        method = req.get_method()
         try:
-            with open_url(req) as resp:
-                raw = resp.read()
+            with open_url(req, timeout=self._timeout) as resp:
+                return resp.read()
         except urllib.error.HTTPError as exc:
             # GitHub says WHY in the body, and a bare HTTPError throws it away.
             # A 422 from create_pull_request is "No commits between main and
@@ -125,24 +145,40 @@ class RestGitHubClient:
             with contextlib.suppress(Exception):
                 detail = (exc.read() or b"").decode("utf-8", "replace").strip()
             raise GitHubError(
-                f"{method} {url} failed: HTTP {exc.code} {exc.reason}"
+                f"{method} {name} failed: HTTP {exc.code} {exc.reason}"
                 + (f" -- {detail}" if detail else ""),
                 status=exc.code,
             ) from exc
-        return json.loads(raw) if raw else None
+        except (OSError, http.client.HTTPException) as exc:
+            # urllib wraps only what fails before the answer starts in a URLError.
+            reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+            raise GitHubError(
+                f"{method} {name} failed: {str(reason) or type(reason).__name__}"
+            ) from exc
 
-    def list_comments(self, issue: int) -> list[Comment]:
-        comments: list[Comment] = []
+    def _list(self, path: str, repo: str | None = None) -> Iterator[dict]:
+        """The entries of a paged list, asking for the next page only when needed.
+
+        A short page does not prove the end, because a server may cap the page below
+        the size asked for: only an empty one does. A server that does not page the
+        list answers every page with all of it, so a page equal to the one before
+        ends it too.
+        """
+        # per_page is GitHub's page size, limit is Forgejo's; each ignores the other.
+        query = f"{'&' if '?' in path else '?'}per_page=100&limit=100"
+        previous = None
         page = 1
         while True:
-            batch = self._request("GET", f"/issues/{issue}/comments?per_page=100&page={page}")
-            if not batch:
-                break
-            comments.extend(Comment(c["id"], c.get("body") or "") for c in batch)
-            if len(batch) < 100:
-                break
+            batch = self._request("GET", f"{path}{query}&page={page}", repo=repo)
+            if not batch or batch == previous:
+                return
+            yield from batch
+            previous = batch
             page += 1
-        return comments
+
+    def list_comments(self, issue: int) -> list[Comment]:
+        comments = self._list(f"/issues/{issue}/comments")
+        return [Comment(c["id"], c.get("body") or "") for c in comments]
 
     def create_comment(self, issue: int, body: str) -> Comment:
         res = self._request("POST", f"/issues/{issue}/comments", {"body": body})
@@ -171,8 +207,7 @@ class RestGitHubClient:
         seconds afterwards can never appear in it, however long the job takes to
         start. See ``flows.pr_review``.
         """
-        data = self._request("GET", f"/issues/{issue}/labels?per_page=100")
-        return [item["name"] for item in (data or [])]
+        return [item["name"] for item in self._list(f"/issues/{issue}/labels")]
 
     def add_labels(self, issue: int, labels: list[str]) -> None:
         self._request("POST", f"/issues/{issue}/labels", {"labels": labels})
@@ -198,18 +233,10 @@ class RestGitHubClient:
         A renamed file counts under both its paths: it changed the place it left too.
         """
         files: list[str] = []
-        page = 1
-        while True:
-            batch = self._request("GET", f"/pulls/{number}/files?per_page=100&page={page}")
-            if not batch:
-                break
-            for f in batch:
-                files.append(f["filename"])
-                if f.get("status") == "renamed" and f.get("previous_filename"):
-                    files.append(f["previous_filename"])
-            if len(batch) < 100:
-                break
-            page += 1
+        for f in self._list(f"/pulls/{number}/files"):
+            files.append(f["filename"])
+            if f.get("status") == "renamed" and f.get("previous_filename"):
+                files.append(f["previous_filename"])
         return files
 
     def create_release(
@@ -246,8 +273,7 @@ class RestGitHubClient:
         objects -- they carry the title, labels, ``merged_at`` and
         ``merge_commit_sha`` tag-on-merge reads.
         """
-        data = self._request("GET", f"/commits/{urllib.parse.quote(sha)}/pulls?per_page=100")
-        return list(data or [])
+        return list(self._list(f"/commits/{urllib.parse.quote(sha)}/pulls"))
 
     def latest_release(self, repo: str) -> Release | None:
         """Latest published GitHub Release of ``repo`` (owner/name), or None."""
@@ -286,7 +312,8 @@ class RestGitHubClient:
 
         Uses the contents API, which GitHub and Forgejo/Gitea both serve, and
         decodes its base64 body. GitHub leaves ``content`` empty above 1 MB; the
-        ``download_url`` it returns then serves the raw bytes.
+        ``download_url`` it returns then serves the raw bytes. That can be on another
+        host, which is not sent the token.
         """
         quoted = urllib.parse.quote(path)
         try:
@@ -306,24 +333,18 @@ class RestGitHubClient:
         if not url:
             return None
         req = urllib.request.Request(url)
+        # The query stays out of an error message: it can hold a token of the link's own.
+        name = url.partition("?")[0]
         if self._token:
-            req.add_header("Authorization", f"Bearer {self._token}")
-        with open_url(req) as resp:
-            return resp.read().decode("utf-8")
+            if origin(url) == origin(self._api):
+                req.add_header("Authorization", f"Bearer {self._token}")
+            else:
+                name += " (sent without the token: not the API's origin)"
+        return self._send(req, name).decode("utf-8")
 
     def list_tags(self, repo: str) -> list[str]:
         """All tag names of ``repo`` (paginated), newest-API-order preserved."""
-        tags: list[str] = []
-        page = 1
-        while True:
-            batch = self._request("GET", f"/tags?per_page=100&page={page}", repo=repo)
-            if not batch:
-                break
-            tags.extend(t["name"] for t in batch)
-            if len(batch) < 100:
-                break
-            page += 1
-        return tags
+        return [t["name"] for t in self._list("/tags", repo)]
 
     def find_open_pr(self, head: str) -> PullRequest | None:
         """The open PR whose head branch is ``head`` on this repo, or None.
@@ -332,34 +353,24 @@ class RestGitHubClient:
         Gitea ignore that filter and return every open PR, and trusting the first
         result there "updates" whichever unrelated PR happens to be newest. So the
         head branch (and repo, to skip a fork's same-named branch) is matched here,
-        and the list is paged until empty: a short page does not prove the end,
-        because the server may cap the page below the size asked for.
+        on every page.
         """
         owner = self._repo.split("/")[0]
-        page = 1
-        while True:
-            # per_page is GitHub's page size, limit is Forgejo's; each ignores the other.
-            batch = self._request(
-                "GET",
-                f"/pulls?state=open&head={owner}:{head}&per_page=50&limit=50&page={page}",
+        for pr in self._list(f"/pulls?state=open&head={owner}:{urllib.parse.quote(head)}"):
+            pr_head = pr.get("head") or {}
+            head_repo = (pr_head.get("repo") or {}).get("full_name")
+            if pr_head.get("ref") != head:
+                continue
+            if head_repo and head_repo.lower() != self._repo.lower():
+                continue
+            return PullRequest(
+                pr["number"],
+                head,
+                pr.get("title") or "",
+                pr.get("body") or "",
+                pr.get("html_url") or "",
             )
-            if not batch:
-                return None
-            for pr in batch:
-                pr_head = pr.get("head") or {}
-                head_repo = (pr_head.get("repo") or {}).get("full_name")
-                if pr_head.get("ref") != head:
-                    continue
-                if head_repo and head_repo.lower() != self._repo.lower():
-                    continue
-                return PullRequest(
-                    pr["number"],
-                    head,
-                    pr.get("title") or "",
-                    pr.get("body") or "",
-                    pr.get("html_url") or "",
-                )
-            page += 1
+        return None
 
     def create_pull_request(self, *, head: str, base: str, title: str, body: str) -> PullRequest:
         res = self._request(
