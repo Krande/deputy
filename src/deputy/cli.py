@@ -199,10 +199,16 @@ def cmd_gitops_update(args: argparse.Namespace) -> int:
 # is bumped through it even on a plain run; one using none keeps the original
 # one-target-one-PR flow, byte for byte.
 _ENGINE_TARGET_KEYS = ("follows", "available", "run", "locations", "source", "aliases")
+# Keys the original flow handles for an image target, which the engine cannot bump;
+# on a pattern target they need the engine too.
+_PR_TARGET_KEYS = ("label_on_update", "pr_body", "release_url")
 
 
 def _uses_engine(target: dict) -> bool:
-    return any(target.get(k) is not None for k in _ENGINE_TARGET_KEYS)
+    keys = _ENGINE_TARGET_KEYS
+    if target.get("image") is None:
+        keys += _PR_TARGET_KEYS
+    return any(target.get(k) is not None for k in keys)
 
 
 def cmd_release_watch(args: argparse.Namespace) -> int:

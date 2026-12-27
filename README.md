@@ -441,10 +441,12 @@ locations = [
   { file = "env/pixi.toml", pattern = '(?m)^runtime = "==([^"]+)"' },
 ]
 # the version app's own release builds against, read from app at its release tag
-follows = { target = "app", file = "deploy/Dockerfile", pattern = 'RUNTIME_IMAGE=[^:]+:(\S+)',
-            range = { file = "pixi.toml", pattern = '(?m)^runtime = "([^"]+)"' } }
-available = { conda = { channel = "conda-forge", package = "runtime" },
-              image = "ghcr.io/owner/runtime-base" }
+follows.target = "app"
+follows.file = "deploy/Dockerfile"
+follows.pattern = 'RUNTIME_IMAGE=[^:]+:(\S+)'
+follows.range = { file = "pixi.toml", pattern = '(?m)^runtime = "([^"]+)"' }
+available.conda = { channel = "conda-forge", package = "runtime" }
+available.image = "ghcr.io/owner/runtime-base"
 
 [[release_watch]]
 name = "plugin"
@@ -645,6 +647,9 @@ flags always win. Found at `./deputy.toml` (override with `--config` /
 `--config` or a non-empty `DEPUTY_TOML` has to exist: otherwise every command that
 reads the file stops with an error naming it (exit 2) instead of running on defaults.
 
+A top-level table or key deputy does not know (`[relase]`) does nothing. It gets a
+warning on stderr, an annotation in Actions, that names it and the closest known one.
+
 ```toml
 [images]                                    # optional: name -> ref, keeps targets DRY
 app = "registry.example.com/web-app"
@@ -768,17 +773,19 @@ key there would be handed to semantic-release.
 | `follows` | no | — | `{target, file, pattern, range = {file, pattern}}`: derive the version from another target's release (see above). |
 | `available` | no | — | `{conda = {channel, package (str or list), subdirs, token_env}, image = "<ref>" or {ref, tag, token_env}}`; `conda` may be a list of tables. |
 | `source` | no | `github` | `github` (latest Release, else semver tag of `repo`) or `conda` (newest version on `available.conda`). |
-| `release_url` | no | the release's page | Link template (`{version}`) for the report and PR body. |
+| `release_url` | no | the release's page (image targets: no link) | Link template (`{version}`) for the report and PR body. |
 | `aliases` | no | `[]` | Other names `--pin` accepts for this target. |
 | `display_name` | no | `name` | How the target reads in a group's `{summary}`. |
 | `run` | no | `[]` | Commands run after the rewrite, before the commit (ungrouped target). |
 | `pr_body` | no | `""` | Text appended to the PR body. |
 | `label_on_update` | no | `true` | Re-apply `labels` when updating an open PR (they are always applied on open). |
 
-A target using `follows`, `available`, `run`, `locations`, `source` or `aliases`
-is bumped through the plan/apply engine; one using none of them keeps the
-original flow, unchanged. Image targets bump alone: they cannot be in a group or
-in a `--json` / `--pin` / `--no-commit` run.
+A target using `follows`, `available`, `run`, `locations`, `source`, `aliases`,
+`release_url`, `pr_body` or `label_on_update` is bumped through the plan/apply
+engine: the PR body is then a table, and the commit message is the PR title. One
+using none of them keeps the original flow, unchanged. Image targets take
+`release_url`, `pr_body` and `label_on_update` in their own flow. They
+bump alone: they cannot be in a group or in a `--json` / `--pin` / `--no-commit` run.
 
 ### `[[release_watch_group]]` schema
 
@@ -916,6 +923,9 @@ version_toml = ["plugins/plugin/pyproject.toml:project.version"]
 # "<path>/CHANGELOG.md"), commit_message, build_command, assets,
 # version_variables, version_json
 ```
+
+`path` is a directory inside the repository, relative to its root; `./app` and `app/`
+are read as `app`. The root itself (`.`) or a path outside the repository is an error.
 
 On a merged PR, deputy releases the packages whose `path` the PR touched, one
 semantic-release run each: the package's own version files, commit (`<name>

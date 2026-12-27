@@ -42,13 +42,14 @@ deputy.
 from __future__ import annotations
 
 import datetime as _dt
+import posixpath
 import re
 import subprocess
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .config import DEPUTY_RELEASE_KEYS, RELEASE_DEFAULTS, deep_merge
+from .config import DEPUTY_RELEASE_KEYS, RELEASE_DEFAULTS, ConfigError, deep_merge
 from .tags import list_tags, tag_version
 
 # Keys of a [[release.packages]] entry that are deputy's own, not semantic-release's.
@@ -76,6 +77,21 @@ class Package:
         return self.tag_format.replace("{version}", version)
 
 
+def _package_path(name: str, raw: object) -> str:
+    """``path`` as git writes it: ``./a``, ``a/`` and ``a//b`` name no changed file as they are.
+
+    A leading ``/`` stands for the repository's root. The root itself, a drive letter and
+    a path that leaves the repository can own no file, so they raise :class:`ConfigError`.
+    """
+    path = posixpath.normpath(str(raw).replace("\\", "/").lstrip("/"))
+    if path == "." or path.split("/")[0] == ".." or re.match(r"[A-Za-z]:", path):
+        raise ConfigError(
+            f"[[release.packages]] {name!r}: path {raw!r} is not a directory inside the "
+            "repository, relative to its root"
+        )
+    return path
+
+
 def release_packages(cfg: dict) -> list[Package]:
     """The ``[[release.packages]]`` declared in deputy.toml (empty: single-package repo).
 
@@ -84,7 +100,8 @@ def release_packages(cfg: dict) -> list[Package]:
     ``version_variables``) are *not* inherited -- a root ``pyproject.toml`` is not
     every package's version file -- so each package states its own.
 
-    Raises ``ValueError`` for an entry without ``name``/``path`` or a repeated name.
+    Raises ``ValueError`` for an entry without ``name``/``path``, a repeated name or a
+    ``path`` that is no directory inside the repository.
     """
     release = dict(cfg.get("release", {}))
     entries = release.pop("packages", []) or []
@@ -110,7 +127,7 @@ def release_packages(cfg: dict) -> list[Package]:
         overrides.setdefault("version_toml", [])
         overrides.setdefault("tag_format", DEFAULT_TAG_FORMAT.replace("{name}", name))
         overrides.setdefault("commit_message", DEFAULT_COMMIT_MESSAGE.replace("{name}", name))
-        path = str(path).replace("\\", "/").strip("/")
+        path = _package_path(name, path)
         packages.append(
             Package(
                 name=name,
