@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import contextlib
+import os
+import pathlib
 import subprocess
 from collections.abc import Callable, Sequence
 
@@ -81,6 +83,65 @@ def commit_and_push(
     runner(["git", "-C", cwd, "commit", "-m", message])
     if push:
         runner(["git", "-C", cwd, "push"])
+
+
+def _git_output(cwd: str, *args: str) -> str | None:
+    """What a git query prints, or None when git answers it with a failure."""
+    res = subprocess.run(["git", "-C", cwd, *args], check=False, capture_output=True, text=True)
+    return res.stdout.rstrip("\n") if res.returncode == 0 else None
+
+
+class CheckoutNotRestoredError(RuntimeError):
+    """A change failed and is still, or partly, in the checkout, the index or the branch."""
+
+
+class CheckoutState:
+    """The branch tip, the index and one file, as they are before that file is changed.
+
+    :meth:`restore` takes a change back that could not be committed or pushed. It
+    returns to this state and not to HEAD's, so that edits nobody committed survive,
+    staged or not. The index is kept whole because a hook may stage other files too.
+    """
+
+    def __init__(self, cwd: str, path: str) -> None:
+        self._cwd = cwd
+        self._file = pathlib.Path(cwd, path)
+        self._content = self._file.read_bytes() if self._file.is_file() else None
+        self._head = self._current_head()
+        # Asked of git: in a linked worktree the index is not in <cwd>/.git.
+        index = _git_output(cwd, "rev-parse", "--git-path", "index")
+        self._index = pathlib.Path(cwd, index) if index else None
+        self._index_content = self._read_index()
+
+    def _current_head(self) -> str | None:
+        return _git_output(self._cwd, "rev-parse", "--verify", "--quiet", "HEAD")
+
+    def _read_index(self) -> bytes | None:
+        return self._index.read_bytes() if self._index and self._index.is_file() else None
+
+    def restore(self) -> None:
+        """Raises ``CalledProcessError`` or ``OSError`` when something cannot be put back."""
+        if self._current_head() != self._head:
+            # Neither command touches the index or the files. A branch without a
+            # commit has nothing to be reset to, so its first commit goes with the ref.
+            back = ["reset", "--soft", self._head] if self._head else ["update-ref", "-d", "HEAD"]
+            run_checked(["git", "-C", self._cwd, *back])
+        self._restore_index()
+        if self._content is not None and self._file.read_bytes() != self._content:
+            self._file.write_bytes(self._content)
+
+    def _restore_index(self) -> None:
+        if self._index is None or self._read_index() == self._index_content:
+            return
+        # git's own way of replacing the index; fails if another process holds the lock.
+        lock = self._index.with_name(self._index.name + ".lock")
+        with lock.open("xb") as fh:
+            fh.write(self._index_content or b"")
+        if self._index_content is None:
+            self._index.unlink()
+            lock.unlink()
+        else:
+            os.replace(lock, self._index)
 
 
 def commit_to_branch(

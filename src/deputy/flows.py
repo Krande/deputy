@@ -9,7 +9,10 @@ from __future__ import annotations
 
 import os
 import pathlib
+import subprocess
 from collections.abc import Callable, Sequence
+
+from ruamel.yaml.error import YAMLError
 
 from .actions_io import (
     PullRequestEvent,
@@ -25,7 +28,13 @@ from .comment import MARKER, render_body
 from .config import RELEASE_DEFAULTS, fill_template
 from .github import GitHubClient, GitHubError, upsert_sticky_comment
 from .gitops import container_images, set_container_images, set_image
-from .gitutils import commit_and_push, commit_to_branch, seed_title_commit
+from .gitutils import (
+    CheckoutNotRestoredError,
+    CheckoutState,
+    commit_and_push,
+    commit_to_branch,
+    seed_title_commit,
+)
 from .labels import (
     DEFAULT_LABEL,
     LABEL_PALETTE,
@@ -681,23 +690,43 @@ def gitops_update(
     (the workflow's checkout step handles the deploy key).
 
     Returns 0 on success; raises if the kind/path don't match (fail loud rather
-    than push an unchanged file).
+    than push an unchanged file). A file that is no valid YAML or UTF-8, or has no
+    such manifest, is a ``ValueError`` that names it.
+
+    When writing, committing or pushing fails, the file, the index and the branch are
+    put back as they were before the error is raised. A commit that was not pushed
+    would otherwise travel with the next push from this checkout, and a repeated run
+    would find nothing left to commit and report success without having pushed.
+    ``CheckoutNotRestoredError`` says that putting them back failed as well.
     """
     reader = reader or (lambda p: pathlib.Path(p).read_text(encoding="utf-8"))
     writer = writer or (lambda p, text: pathlib.Path(p).write_text(text, encoding="utf-8"))
     commit_fn = commit_fn or commit_and_push
 
     full = str(pathlib.PurePosixPath(repo_dir) / file)
-    patched, matched = set_image_fn(reader(full), kind=kind, image_path=image_path, image=image)
-    writer(full, patched)
-    print(f"Patched {matched} {kind} doc(s) in {file} -> {image}")
+    try:
+        patched, matched = set_image_fn(reader(full), kind=kind, image_path=image_path, image=image)
+    except (ValueError, YAMLError) as exc:
+        raise ValueError(f"{file}: {exc}") from exc
 
-    commit_fn(
-        repo_dir,
-        [file],
-        message or f"chore(gitops): set {kind} image to {image}",
-        push=push,
-    )
+    before = CheckoutState(repo_dir, file)
+    try:
+        writer(full, patched)
+        print(f"Patched {matched} {kind} doc(s) in {file} -> {image}")
+        commit_fn(
+            repo_dir,
+            [file],
+            message or f"chore(gitops): set {kind} image to {image}",
+            push=push,
+        )
+    except Exception as exc:
+        try:
+            before.restore()
+        except (OSError, subprocess.CalledProcessError) as undo:
+            raise CheckoutNotRestoredError(
+                f"{exc}; and the change to {file} could not be taken back: {undo}"
+            ) from exc
+        raise
     return 0
 
 

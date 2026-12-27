@@ -299,6 +299,10 @@ deputy gitops-update --target web-app-beta --tag sha-abc-42   # one target
 deputy gitops-update --all --tag sha-abc-42                       # every target
 ```
 
+A target that fails (a missing file, no matching manifest, a refused push) is named
+on stderr with the reason and leaves nothing behind in the checkout, neither a changed
+file nor an unpushed commit; the other targets still run, and the exit code is 1.
+
 Ad-hoc (everything on the command line, no `deputy.toml`):
 
 ```sh
