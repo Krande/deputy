@@ -39,6 +39,11 @@ Flag-taking commands pass them through `args`:
     github-token: ${{ secrets.GITHUB_TOKEN }}
 ```
 
+`args` is split into words at spaces and line breaks, with quotes and backslashes
+as in a shell, but no shell reads it: `$VAR`, `$(...)`, backticks, globs, `~`, `;`,
+`|` and redirects reach deputy as plain text. To insert a value, use a `${{ }}`
+expression.
+
 Why this and not `pip install` in a `run:` step:
 
 * **One version per call site, where tooling can see it.** A version inside a

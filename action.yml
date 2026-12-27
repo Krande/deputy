@@ -40,8 +40,11 @@ inputs:
     required: true
   args:
     description: >-
-      Extra flags, appended verbatim. Only gitops-update and release-watch take
-      any; pr-review and tag-on-merge need none.
+      Extra flags, split into words at spaces and line breaks. Quotes and
+      backslashes work as in a shell, but no shell reads them: variables,
+      command substitution, globs, `;`, pipes and redirects are passed to deputy
+      as plain text. Only gitops-update and release-watch take any; pr-review
+      and tag-on-merge need none.
     required: false
     default: ""
   github-token:
@@ -108,11 +111,61 @@ runs:
       run: pip install -c constraints.txt .
 
     - name: Run deputy ${{ inputs.command }}
-      shell: bash
-      run: deputy ${{ inputs.command }} ${{ inputs.args }}
+      # The inputs arrive as environment variables, never as an expression inside
+      # `run:`: the runner pastes an expression's value into the script, where it
+      # would run as code, with the token in reach.
+      #
+      # shlex splits them as bash does, except for a backslash before a line break
+      # (bash drops both) and before `$` or a backtick in double quotes (bash drops
+      # the backslash). unescape() does those two, and leaves single quotes alone.
+      #
+      # The no-op SIGINT handler is for a cancelled job: the runner signals this
+      # process first, and subprocess would kill deputy at once, perhaps between
+      # a tag and its release. bash let it run on for the runner's grace period.
+      #
+      # `-I` keeps the script's directory, the runner's temp directory, off the
+      # import path. The messages never contain the value, which could itself hold
+      # workflow commands.
+      shell: python -I {0}
+      run: |
+        import os, re, shlex, signal, subprocess, sys
+
+        def unescape(match):
+            if match[0].startswith("'"):
+                return match[0]
+            return re.sub(
+                r"\\(.)",
+                lambda m: {"\n": "", "$": "$", "`": "`"}.get(m[1], m[0]),
+                match[0],
+                flags=re.DOTALL,
+            )
+
+        def words(name, value):
+            quoted = r"""'[^']*'|"(?:\\.|[^"\\])*"|\\."""
+            try:
+                return shlex.split(re.sub(quoted, unescape, value, flags=re.DOTALL))
+            except ValueError:
+                sys.exit(f"::error::deputy action: the input '{name}' has an unclosed quote or ends in a backslash.")
+
+        command = os.environ.pop("DEPUTY_COMMAND")
+        args = os.environ.pop("DEPUTY_ARGS")
+        argv = ["deputy", *words("command", command), *words("args", args)]
+        if "$" in args or "`" in args:
+            print(
+                "::warning::deputy action: the input 'args' contains a dollar sign or a backtick."
+                " args is no longer read by a shell, so it is passed on as plain text."
+                " To insert a value, use a $" "{{ }} expression in the workflow.",
+                flush=True,
+            )
+        signal.signal(signal.SIGINT, lambda *_: None)
+        code = subprocess.run(argv).returncode
+        sys.exit(code if code >= 0 else 128 - code)
       env:
+        # For the script above, which removes them before it starts deputy.
+        DEPUTY_COMMAND: ${{ inputs.command }}
+        DEPUTY_ARGS: ${{ inputs.args }}
         # Passed unconditionally, including when empty, which is safe BECAUSE of
-        # how deputy reads them: the three DEPUTY_* vars are
+        # how deputy reads them: the three DEPUTY_* vars below are
         # `os.environ.get(X) or <default>`, so "" falls through to the default,
         # and HAS_SOURCE_KEY is compared `== "true"`, so "" is simply false.
         # A composite action cannot omit an env key conditionally, so this
