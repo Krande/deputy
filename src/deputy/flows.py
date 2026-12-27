@@ -1029,7 +1029,15 @@ def _watch_image(
     title = fill_template(target.get("pr_title", DEFAULT_PR_TITLE), name=name, version=new_version)
     marker = MARKER_TEMPLATE.format(name=name)
     was = [f"`{file}` {container}: `{image}`" for file, container, image in running]
-    body = render_image_pr_body(name, was, new_ref, upstream, marker)
+    body = render_image_pr_body(
+        name,
+        was,
+        new_ref,
+        upstream,
+        marker,
+        release_url=fill_template(target.get("release_url") or "", name=name, version=new_version),
+        extra=target.get("pr_body") or "",
+    )
     labels = list(target.get("labels", DEFAULT_LABELS))
 
     if dry_run:
@@ -1059,7 +1067,14 @@ def _watch_image(
         print(f"[{name}] nothing to commit: {base} already holds {new_ref}; no PR asked for")
         return 0
     _open_or_update_pr(
-        client, name=name, branch=branch, base=base, title=title, body=body, labels=labels
+        client,
+        name=name,
+        branch=branch,
+        base=base,
+        title=title,
+        body=body,
+        labels=labels,
+        label_on_update=bool(target.get("label_on_update", True)),
     )
     return 0
 
@@ -1073,8 +1088,12 @@ def _open_or_update_pr(
     title: str,
     body: str,
     labels: list[str],
+    label_on_update: bool = True,
 ) -> None:
-    """Open the target's PR, or update the open one on the same head branch."""
+    """Open the target's PR, or update the open one on the same head branch.
+
+    Without ``label_on_update`` an open PR keeps the labels it has.
+    """
     existing = client.find_open_pr(branch)
     if existing is not None:
         client.update_pull_request(existing.number, title=title, body=body)
@@ -1085,7 +1104,7 @@ def _open_or_update_pr(
         number = pr.number
         print(f"[{name}] opened PR #{number}")
 
-    if labels:
+    if labels and (existing is None or label_on_update):
         client.add_labels(number, labels)
 
 
