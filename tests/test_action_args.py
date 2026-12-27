@@ -109,6 +109,7 @@ def test_command_is_split_the_same_way(run_step, command, expected):
         "> marker",
         "a\ntouch marker",
         "$HOME $GITHUB_TOKEN",
+        "--summary $GITHUB_STEP_SUMMARY",
     ],
 )
 def test_shell_syntax_is_passed_as_text(run_step, tmp_path, args):
