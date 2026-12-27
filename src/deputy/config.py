@@ -13,8 +13,10 @@ overrides.
 
 from __future__ import annotations
 
+import difflib
 import os
 import re
+import sys
 import tempfile
 import tomllib
 from pathlib import Path
@@ -22,10 +24,22 @@ from typing import Any
 
 import tomli_w
 
+from .actions_io import annotate
 from .labels import DEFAULT_LABEL, RELEASE_FORCE_FLAG
 from .tags import message_with_run_id
 
 DEFAULT_CONFIG_FILE = "deputy.toml"
+
+# Every top-level name deputy reads from deputy.toml. Any other is reported by
+# load_config, so a new table has to be added here too (a test compares the two).
+KNOWN_NAMES = (
+    "images",
+    "gitops",
+    "release_watch",
+    "release_watch_group",
+    "pr_review",
+    "release",
+)
 
 # Env override for [pr_review].default_label (the "CLI flag / env var" layer).
 DEFAULT_LABEL_ENV = "DEPUTY_DEFAULT_LABEL"
@@ -113,6 +127,8 @@ def load_config(path: str | None = None) -> dict:
     Returns ``{}`` when there is no file at the default place — deputy runs fine on
     built-in defaults alone. A path somebody named is different: going on without it
     would run on defaults they did not ask for, so that raises :class:`ConfigError`.
+
+    A top-level name deputy does not know gets a warning, see :func:`warn_unknown_names`.
     """
     env = os.environ.get("DEPUTY_TOML")
     p = Path(path or env or DEFAULT_CONFIG_FILE)
@@ -123,7 +139,28 @@ def load_config(path: str | None = None) -> dict:
             )
         return {}
     with p.open("rb") as fh:
-        return tomllib.load(fh)
+        cfg = tomllib.load(fh)
+    warn_unknown_names(cfg, str(p))
+    return cfg
+
+
+def warn_unknown_names(cfg: dict, source: str) -> None:
+    """Name each top-level table or key that nothing reads, and the known one it resembles.
+
+    Not an error: the file may hold a table for a newer deputy. Written to stderr,
+    since stdout may be a ``--json`` report; in Actions as an annotation.
+    """
+    for name in cfg:
+        if name in KNOWN_NAMES:
+            continue
+        message = f"{source}: {name!r} is no table or key this deputy knows, so it does nothing"
+        near = difflib.get_close_matches(name.lower(), KNOWN_NAMES, n=1, cutoff=0.75)
+        if near:
+            message += f"; did you mean {near[0]!r}?"
+        if os.environ.get("GITHUB_ACTIONS") == "true":
+            annotate("warning", message, stream=sys.stderr)
+        else:
+            print(f"deputy: warning: {message}", file=sys.stderr)
 
 
 # ── pr-review knobs ───────────────────────────────────────────────────────────

@@ -14,7 +14,7 @@ description: Run a deputy command (pr-review, tag-on-merge, gitops-update, relea
 #   * A COMMENT DRIFTS FROM THE PIN. The same file's header said v0.5.5 while
 #     the `run:` below it installed v0.8.1.
 #
-# With `uses: Krande/deputy@v0.8.1`, THE REF IS THE PIN. There is one version
+# With `uses: Krande/deputy@vX.Y.Z`, THE REF IS THE PIN. There is one version
 # per call site, it is in the field tooling already understands, and the
 # `git+https://` string disappears.
 #
@@ -88,7 +88,9 @@ runs:
   using: composite
   steps:
     - name: Set up Python for deputy
-      uses: actions/setup-python@v7
+      # By commit, not by tag: a tag can be moved, and this runs in jobs that
+      # hold a release key.
+      uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
       with:
         python-version: ${{ inputs.python-version }}
 

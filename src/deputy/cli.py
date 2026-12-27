@@ -24,7 +24,7 @@ Env used:
     GH_TOKEN            REST auth for tag-on-merge (the pushed commit's PR, Releases)
     GH_TOKEN            REST auth for release-watch (bump PRs; also the upstream
                         lookup unless DEPUTY_UPSTREAM_API_URL is set)
-    DEPUTY_API_URL      REST base of the forge hosting the release-watch PRs
+    DEPUTY_API_URL      REST base of the forge hosting GITHUB_REPOSITORY
                         (default: GITHUB_API_URL, else https://api.github.com)
     DEPUTY_UPSTREAM_API_URL  REST base to look upstream releases up on, when that
                         is another forge than the PRs (e.g. GitHub from Forgejo)
@@ -84,10 +84,12 @@ from .config import (
     write_release_config,
 )
 from .flows import create_sshkey, gitops_update, pr_review, release_watch, tag_on_merge
-from .github import RestGitHubClient
+from .github import GitHubError, RestGitHubClient
+from .gitutils import CheckoutNotRestoredError
 from .packages import release_packages
 from .release_watch import parse_pin_args
 from .release_watch_plan import (
+    IO_ERRORS,
     MODE_DRY_RUN,
     MODE_NO_COMMIT,
     MODE_PUSH,
@@ -118,18 +120,23 @@ def _marker(cfg: dict) -> str:
 
 def cmd_pr_review(args: argparse.Namespace) -> int:
     cfg = load_config(args.config)
-    client = RestGitHubClient(os.environ["GITHUB_TOKEN"], os.environ["GITHUB_REPOSITORY"])
+    client = _consumer_client(os.environ["GITHUB_TOKEN"], os.environ["GITHUB_REPOSITORY"])
     event = read_event()
-    return pr_review(
-        event,
-        client,
-        has_source_key=os.environ.get("HAS_SOURCE_KEY") == "true",
-        secrets_withheld_from=secrets_withheld_from(event),
-        marker=_marker(cfg),
-        config_file=_release_config_path(cfg),
-        default_label=resolve_default_label(cfg),
-        packages=release_packages(cfg),
-    )
+    try:
+        return pr_review(
+            event,
+            client,
+            has_source_key=os.environ.get("HAS_SOURCE_KEY") == "true",
+            secrets_withheld_from=secrets_withheld_from(event),
+            marker=_marker(cfg),
+            config_file=_release_config_path(cfg),
+            default_label=resolve_default_label(cfg),
+            packages=release_packages(cfg),
+        )
+    except GitHubError as exc:
+        hint = " (the API does not accept GITHUB_TOKEN)" if exc.status == 401 else ""
+        print(f"deputy: error: {exc}{hint}", file=sys.stderr)
+        return 1
 
 
 def cmd_tag_on_merge(args: argparse.Namespace) -> int:
@@ -146,7 +153,7 @@ def cmd_tag_on_merge(args: argparse.Namespace) -> int:
     # pull_request_target run without packages needs neither.
     if packages or is_push_event(event):
         token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN", "")
-        client = RestGitHubClient(token, os.environ["GITHUB_REPOSITORY"], api=_consumer_api())
+        client = _consumer_client(token, os.environ["GITHUB_REPOSITORY"])
     return tag_on_merge(
         event,
         config_file=_release_config_path(cfg, run_id),
@@ -174,10 +181,7 @@ def cmd_gitops_update(args: argparse.Namespace) -> int:
             targets = [find_target(cfg, name) for name in args.target]
         if not (args.tag or args.image):
             _fail("--target/--all needs --tag (or an explicit --image)")
-        rc = 0
-        for t in targets:
-            rc |= _bump_one(args, cfg, t)
-        return rc
+        return _bump_each(args, cfg, targets)
 
     # Ad-hoc mode: everything on the command line, no deputy.toml needed.
     missing = [
@@ -192,17 +196,45 @@ def cmd_gitops_update(args: argparse.Namespace) -> int:
     ]
     if missing:
         _fail(f"without --target/--all these are required: {', '.join(missing)}")
-    return _bump_one(args, cfg, target=None)
+    return _bump_each(args, cfg, [None])
+
+
+def _bump_each(args: argparse.Namespace, cfg: dict, targets: list[dict | None]) -> int:
+    """Bump every target; one that fails is reported by name and the others still run."""
+    names = [
+        str(t.get("name") or f"target {i}") if t is not None else args.file
+        for i, t in enumerate(targets, start=1)
+    ]
+    rc = 0
+    for i, (name, target) in enumerate(zip(names, targets, strict=True)):
+        try:
+            rc |= _bump_one(args, cfg, target)
+        except CheckoutNotRestoredError as exc:
+            # Another target's commit or push from this checkout could take it along.
+            print(f"[{name}] error: {exc}", file=sys.stderr)
+            for skipped in names[i + 1 :]:
+                print(f"[{skipped}] not run: {name} is still in the checkout", file=sys.stderr)
+            return 1
+        except (ValueError, *IO_ERRORS) as exc:
+            print(f"[{name}] error: {str(exc) or type(exc).__name__}", file=sys.stderr)
+            rc = 1
+    return rc
 
 
 # Target keys only the plan/apply engine understands. A target using any of them
 # is bumped through it even on a plain run; one using none keeps the original
 # one-target-one-PR flow, byte for byte.
-_ENGINE_TARGET_KEYS = ("follows", "available", "run", "locations", "source", "aliases")
+_ENGINE_TARGET_KEYS = ("follows", "available", "run", "run_env", "locations", "source", "aliases")
+# Keys the original flow handles for an image target, which the engine cannot bump;
+# on a pattern target they need the engine too.
+_PR_TARGET_KEYS = ("label_on_update", "pr_body", "release_url")
 
 
 def _uses_engine(target: dict) -> bool:
-    return any(target.get(k) is not None for k in _ENGINE_TARGET_KEYS)
+    keys = _ENGINE_TARGET_KEYS
+    if target.get("image") is None:
+        keys += _PR_TARGET_KEYS
+    return any(target.get(k) is not None for k in keys)
 
 
 def cmd_release_watch(args: argparse.Namespace) -> int:
@@ -217,7 +249,7 @@ def cmd_release_watch(args: argparse.Namespace) -> int:
     log = (lambda msg: print(msg, file=sys.stderr)) if args.json else print
 
     consumer_repo = os.environ.get("GITHUB_REPOSITORY", "")
-    client = RestGitHubClient(os.environ.get("GH_TOKEN", ""), consumer_repo, api=_consumer_api())
+    client = _consumer_client(os.environ.get("GH_TOKEN", ""), consumer_repo)
 
     if args.publish:
         if args.all or args.target or args.group or args.pin:
@@ -334,10 +366,28 @@ def _consumer_api() -> str:
     )
 
 
+def _consumer_client(token: str, repo: str) -> RestGitHubClient:
+    """The client for the consumer repo, the same for every command but its token."""
+    return RestGitHubClient(token, repo, _consumer_api())
+
+
+def _check_target(args: argparse.Namespace, target: dict) -> None:
+    """Raise :class:`ConfigError` for a value of a [[gitops]] table that cannot be used."""
+    for key in ("image", "file", "image_path"):
+        if not (getattr(args, key) or target.get(key)):
+            raise ConfigError(f"{key!r} is missing or empty in its [[gitops]] table")
+    for key in ("name", "image", "repo_dir", "file", "kind", "image_path", "message"):
+        if not isinstance(target.get(key, ""), str):
+            raise ConfigError(f"{key!r} must be a string, not {target[key]!r}")
+
+
 def _bump_one(args: argparse.Namespace, cfg: dict, target: dict | None) -> int:
     """Resolve one target's fields (CLI flag > deputy.toml > default) and bump it."""
     t = target or {}
+    _check_target(args, t)
     base_ref = args.image or resolve_image_ref(cfg, t["image"])
+    if not isinstance(base_ref, str):
+        raise ConfigError(f"[images] {t['image']!r} must be a string, not {base_ref!r}")
     image = compose_image(base_ref, args.tag)
     name = t.get("name", "")
     template = args.message or t.get("message") or "chore(gitops): set {kind} image to {image}"

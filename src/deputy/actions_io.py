@@ -11,6 +11,7 @@ import json
 import os
 from collections.abc import Callable
 from dataclasses import dataclass
+from typing import TextIO
 
 
 @dataclass
@@ -149,13 +150,20 @@ def escape_command_data(text: str) -> str:
     return text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
 
 
-def annotate(level: str, message: str, *, summary_fn: Callable[[str], None] | None = None) -> None:
+def annotate(
+    level: str,
+    message: str,
+    *,
+    summary_fn: Callable[[str], None] | None = None,
+    stream: TextIO | None = None,
+) -> None:
     """Show ``message`` on the run's page: a ``::level::`` annotation and a summary line.
 
     ``level`` is ``notice``, ``warning`` or ``error``. An annotation explains a
     result, it never changes one, so a summary file that cannot be written is ignored.
+    ``stream`` is stdout unless given; the runner reads annotations from stderr as well.
     """
-    print(f"::{level}::{escape_command_data(message)}", flush=True)
+    print(f"::{level}::{escape_command_data(message)}", file=stream, flush=True)
     with contextlib.suppress(OSError):
         (summary_fn or append_step_summary)(
             f"**{level.capitalize()}:** {' '.join(message.split())}\n"

@@ -23,13 +23,15 @@ pytest without a network or a repository.
 
 from __future__ import annotations
 
+import contextlib
 import http.client
 import os
 import pathlib
 import re
+import stat
 import subprocess
 import tempfile
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -72,6 +74,11 @@ MODE_PUBLISH = "publish"
 
 # How much of a failing command's output travels in the JSON / summary.
 OUTPUT_TAIL_CHARS = 6000
+
+#: deputy's own API tokens. ``run`` commands do not get them (nor what a
+#: ``token_env`` names) unless the unit's ``run_env`` does: they often install and
+#: run the new upstream version, which nobody has reviewed yet.
+API_TOKEN_VARS = ("GH_TOKEN", "GITHUB_TOKEN", "DEPUTY_UPSTREAM_TOKEN")
 
 Log = Callable[[str], None]
 RunCmd = Callable[[str, str, dict[str, str]], tuple[int, str]]
@@ -139,6 +146,7 @@ class Unit:
     pr_title: str
     labels: list[str]
     run: list[str]
+    run_env: list[str]
     on_waiting: str
     pr_body: str
     label_on_update: bool
@@ -188,6 +196,27 @@ def _str_list(value: object, what: str) -> list[str]:
     return [str(v) for v in value]
 
 
+def _run_env(table: dict, where: str) -> list[str]:
+    value = table.get("run_env", [])
+    if not isinstance(value, list) or not all(isinstance(v, str) and v.strip() for v in value):
+        raise KeyError(f"{where}: run_env must be a list of non-empty strings")
+    return list(value)
+
+
+def _token_env_names(targets: Iterable[dict]) -> set[str]:
+    """Every variable a ``token_env`` of ``targets`` names, also in a malformed table."""
+    names: set[str] = set()
+    for target in targets:
+        available = target.get("available")
+        if not isinstance(available, dict):
+            continue
+        conda = available.get("conda")
+        for table in [*(conda if isinstance(conda, list) else [conda]), available.get("image")]:
+            if isinstance(table, dict) and isinstance(table.get("token_env"), str):
+                names.add(table["token_env"])
+    return names
+
+
 def unit_for_group(group: dict, *, branch: str | None = None, title: str | None = None) -> Unit:
     name = group.get("name")
     if not name:
@@ -206,6 +235,7 @@ def unit_for_group(group: dict, *, branch: str | None = None, title: str | None 
         pr_title=title or group.get("pr_title", DEFAULT_GROUP_PR_TITLE),
         labels=_str_list(group.get("labels", DEFAULT_LABELS), f"group {name!r}: labels"),
         run=_str_list(group.get("run"), f"group {name!r}: run"),
+        run_env=_run_env(group, f"group {name!r}"),
         on_waiting=on_waiting,
         pr_body=group.get("pr_body", ""),
         label_on_update=bool(group.get("label_on_update", True)),
@@ -223,6 +253,7 @@ def unit_for_target(target: dict, *, branch: str | None = None, title: str | Non
         pr_title=title or target.get("pr_title", DEFAULT_PR_TITLE),
         labels=_str_list(target.get("labels", DEFAULT_LABELS), f"target {name!r}: labels"),
         run=_str_list(target.get("run"), f"target {name!r}: run"),
+        run_env=_run_env(target, f"target {name!r}"),
         on_waiting="wait",
         pr_body=target.get("pr_body", ""),
         label_on_update=bool(target.get("label_on_update", True)),
@@ -324,6 +355,100 @@ def put_back(repo_dir: str, copies: dict[str, bytes]) -> None:
         pathlib.Path(repo_dir, path).write_bytes(content)
 
 
+def _file_state(path: pathlib.Path) -> tuple[str, bytes, int] | None:
+    """What ``path`` is and holds, to compare and to put back; None when absent."""
+    try:
+        mode = path.lstat().st_mode
+        if stat.S_ISLNK(mode):
+            return "link", os.fsencode(os.readlink(path)), 0
+        if stat.S_ISREG(mode):
+            return "file", path.read_bytes(), stat.S_IMODE(mode)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    except PermissionError:
+        pass
+    # A nested repository, or a file that cannot be read: neither can be copied.
+    return "other", b"", 0
+
+
+class CheckoutSnapshot:
+    """The checkout as one unit of a ``--no-commit`` run found it.
+
+    Unlike a push run, such a run starts a unit on top of what the earlier ones left,
+    so HEAD is not what a file has to be compared with, nor put back to. This keeps
+    the content of every file that differs from HEAD; any other file is as HEAD has it.
+    """
+
+    def __init__(
+        self,
+        repo_dir: str,
+        pin_files: Sequence[str],
+        changed_files: Callable[[str], set[str]],
+        restore: Callable[[str, Sequence[str]], None],
+    ) -> None:
+        self._dir = repo_dir
+        self._changed_files = changed_files
+        self._restore = restore
+        out = subprocess.run(
+            ["git", "-C", repo_dir, "rev-parse", "--git-path", "index"],
+            check=True,
+            stdout=subprocess.PIPE,
+        ).stdout
+        self._index = pathlib.Path(repo_dir, os.fsdecode(out).rstrip("\n"))
+        self._index_content = self._index.read_bytes() if self._index.exists() else None
+        # The pin files are named as well: git does not list one it ignores.
+        self.states = {
+            path: _file_state(pathlib.Path(repo_dir, path))
+            for path in {*pin_files, *changed_files(repo_dir)}
+        }
+
+    def touched(self) -> set[str]:
+        """The files whose content is not what it was.
+
+        First puts the index back: what one unit's command staged would otherwise go
+        into the next commit, which may be another unit's.
+        """
+        if self._index_content is not None and self._index.read_bytes() != self._index_content:
+            self._index.write_bytes(self._index_content)
+        return {
+            path
+            for path in self._changed_files(self._dir) | self.states.keys()
+            if path not in self.states
+            or _file_state(pathlib.Path(self._dir, path)) != self.states[path]
+        }
+
+    def put_back(self) -> set[str]:
+        """Undo every change since; returns the files for which that failed."""
+        # Ignore files first: without them a file that was ignored looks like a new one.
+        for path in self.touched():
+            if pathlib.PurePosixPath(path).name == ".gitignore":
+                self._put_back(path)
+        for path in self.touched():
+            self._put_back(path)
+        return self.touched()
+
+    def _put_back(self, path: str) -> None:
+        full = pathlib.Path(self._dir, path)
+        # An error here shows in what `put_back` returns.
+        with contextlib.suppress(OSError):
+            if path not in self.states:
+                self._restore(self._dir, [path])
+                return
+            state = self.states[path]
+            if state is None:
+                full.unlink(missing_ok=True)
+                return
+            kind, content, mode = state
+            full.parent.mkdir(parents=True, exist_ok=True)
+            if kind == "link" or full.is_symlink():
+                full.unlink(missing_ok=True)
+            if kind == "link":
+                full.symlink_to(os.fsdecode(content))
+            elif kind == "file":
+                full.write_bytes(content)
+                full.chmod(mode)
+
+
 def _tail(text: str) -> str:
     return text if len(text) <= OUTPUT_TAIL_CHARS else "…" + text[-OUTPUT_TAIL_CHARS:]
 
@@ -358,7 +483,7 @@ class ReleaseWatchEngine:
         run_cmd: RunCmd | None = None,
         changed_files: Callable[[str], set[str]] | None = None,
         restore: Callable[[str, Sequence[str]], None] | None = None,
-        commit_fn: Callable[..., None] | None = None,
+        commit_fn: Callable[..., bool | None] | None = None,
         log: Log | None = None,
         env: dict[str, str] | None = None,
     ) -> None:
@@ -392,9 +517,17 @@ class ReleaseWatchEngine:
         self.env = dict(os.environ if env is None else env)
         self._resolved: dict[str, TargetResult] = {}
         self._resolving: list[str] = []
+        # Set by run_units. With --no-commit, several units share one checkout.
+        self.several_units = False
+        self._changed_by: dict[str, str] = {}  # file -> the unit that changed it
+        self._bumped_by: dict[str, str] = {}  # target -> the unit that bumped it
 
     def _path(self, file: str) -> str:
         return str(pathlib.PurePosixPath(self.repo_dir) / file)
+
+    def _git_path(self, file: str) -> str:
+        """``file`` as git names it, however the config spells it."""
+        return pathlib.PurePath(os.path.relpath(self._path(file), self.repo_dir)).as_posix()
 
     # ── resolve ──────────────────────────────────────────────────────────────
     def resolve(self, name: str) -> TargetResult:
@@ -691,12 +824,16 @@ class ReleaseWatchEngine:
             self.log(f"[{unit.name}] would bump on {unit.branch}: {res.title} (dry-run)")
             return res
 
+        if self.mode == MODE_NO_COMMIT and self.several_units:
+            self._apply_apart(unit, res, moving)
+            return res
+
         baseline: set[str] | None = None
         copies: dict[str, bytes] = {}
         try:
             copies = uncommitted_copies(self.repo_dir, rewritten)
             baseline = self.changed_files(self.repo_dir)
-            self._rewrite(unit, moving)
+            self._write(unit, self._rewritten(moving))
             self._run_commands(unit, res)
             extra = sorted(self.changed_files(self.repo_dir) - baseline - set(rewritten))
         except (ResolveError, ValueError, *IO_ERRORS) as exc:
@@ -720,6 +857,65 @@ class ReleaseWatchEngine:
             put_back(self.repo_dir, copies)
         return res
 
+    def _apply_apart(self, unit: Unit, res: UnitResult, moving: list[TargetResult]) -> None:
+        """Rewrite and run ``unit`` in a checkout it shares with the run's other units.
+
+        ``--publish`` commits whole files, so each may hold one unit's change only: a
+        unit that changes a file an earlier one changed is an error, and a unit that
+        ends in an error is undone.
+        """
+        label = f"{unit.kind} {unit.name!r}"
+        pin_files = {file: self._git_path(file) for file in res.files}
+        snapshot: CheckoutSnapshot | None = None
+        try:
+            texts = self._rewritten(moving)
+            self._refuse_shared_pins(moving, texts)
+            snapshot = CheckoutSnapshot(
+                self.repo_dir, list(pin_files.values()), self.changed_files, self.restore
+            )
+            self._write(unit, texts)
+            self._run_commands(unit, res)
+            touched = snapshot.touched()
+            shared = sorted(touched & self._changed_by.keys())
+            if shared:
+                raise self._shared_file_error(shared[0])
+        except (ResolveError, ValueError, *IO_ERRORS) as exc:
+            res.status, res.error = "error", str(exc)
+            if snapshot is not None:
+                try:
+                    left = snapshot.put_back()
+                except IO_ERRORS as undo_exc:
+                    left = set(pin_files.values())
+                    res.error += f"\nputting the files back failed: {undo_exc}"
+                if left:
+                    res.error += f"\nnot put back: {', '.join(sorted(left))}"
+                for path in left:
+                    self._changed_by.setdefault(path, label)
+            self.log(f"[{unit.name}] error: {res.error}")
+            return
+        self._changed_by.update(dict.fromkeys(touched, label))
+        self._bumped_by.update({t.name: label for t in moving})
+        # Only what this unit changed: a later one may change the other pin files.
+        res.files = [file for file, path in pin_files.items() if path in touched]
+        res.files += sorted(touched - snapshot.states.keys())
+        self.log(f"[{unit.name}] applied, not committed (--no-commit)")
+
+    def _refuse_shared_pins(self, moving: list[TargetResult], texts: dict[str, str]) -> None:
+        for t in moving:
+            for file, _ in target_locations(self.targets[t.name]):
+                path = self._git_path(file)
+                owner = self._changed_by.get(path)
+                # A target the owner bumped already has nothing left to rewrite here.
+                if owner and (file in texts or self._bumped_by.get(t.name) == owner):
+                    raise self._shared_file_error(path)
+
+    def _shared_file_error(self, path: str) -> ResolveError:
+        return ResolveError(
+            f"{path} was already changed by {self._changed_by[path]} in this --no-commit run, "
+            "and publishing could not tell the two changes apart: put the targets in one group, "
+            "or run the units one at a time (--group / --target)"
+        )
+
     @staticmethod
     def _title(unit: Unit, moving: list[TargetResult]) -> str:
         summary = ", ".join(f"{t.display} {t.to}" for t in moving)
@@ -734,7 +930,8 @@ class ReleaseWatchEngine:
                     files.append(file)
         return files
 
-    def _rewrite(self, unit: Unit, moving: list[TargetResult]) -> None:
+    def _rewritten(self, moving: list[TargetResult]) -> dict[str, str]:
+        """The new text of each file the bump changes; writes nothing."""
         # Fresh reads, applied in turn: several targets may share a file.
         texts: dict[str, str] = {}
         changed: list[str] = []
@@ -751,14 +948,29 @@ class ReleaseWatchEngine:
                 )
                 if count and file not in changed:
                     changed.append(file)
-        for file in changed:
-            self.writer(self._path(file), texts[file])
-        self.log(f"[{unit.name}] rewrote {', '.join(changed)}")
+        return {file: texts[file] for file in changed}
+
+    def _write(self, unit: Unit, texts: dict[str, str]) -> None:
+        for file, text in texts.items():
+            self.writer(self._path(file), text)
+        self.log(f"[{unit.name}] rewrote {', '.join(texts)}")
+
+    def _command_env(self, unit: Unit) -> dict[str, str]:
+        """deputy's environment without the tokens ``unit.run_env`` does not name."""
+        tokens = {*API_TOKEN_VARS, *_token_env_names(self.targets.values())}
+        withheld = tokens - set(unit.run_env)
+        names = sorted(name for name in withheld if self.env.get(name))
+        if names:
+            self.log(
+                f"[{unit.name}] not passed to the run commands: {', '.join(names)} "
+                "(to pass one on, name it in run_env in deputy.toml)"
+            )
+        return {name: value for name, value in self.env.items() if name not in withheld}
 
     def _run_commands(self, unit: Unit, res: UnitResult) -> None:
         if not unit.run:
             return
-        env = dict(self.env)
+        env = self._command_env(unit)
         for t in res.targets:
             version = t.to if t.status == "ok" else t.from_
             env[env_name("DEPUTY_VERSION", t.name)] = version or ""
@@ -778,9 +990,14 @@ class ReleaseWatchEngine:
     def _publish(self, res: UnitResult) -> None:
         unit = res.unit
         try:
-            self.commit_fn(
+            committed = self.commit_fn(
                 self.repo_dir, unit.branch, list(res.files), res.title, base=self.base, push=True
             )
+            if committed is False:
+                # The commit already holds these versions; no branch was pushed.
+                res.status, res.title, res.body, res.files = "unchanged", "", "", []
+                self.log(f"[{unit.name}] nothing to commit; no PR asked for")
+                return
             res.pr = open_or_update_pr(
                 self.client,
                 branch=unit.branch,
@@ -908,6 +1125,7 @@ def report_rc(report: dict[str, Any]) -> int:
 
 def run_units(units: list[Unit], engine: ReleaseWatchEngine) -> tuple[int, dict[str, Any]]:
     """Process every unit; return (exit code, report)."""
+    engine.several_units = len(units) > 1
     results = [engine.process(u) for u in units]
     report = make_report(engine.mode, results)
     return report_rc(report), report
@@ -918,7 +1136,7 @@ def publish_report(
     client: GitHubClient,
     *,
     repo_dir: str = ".",
-    commit_fn: Callable[..., None] | None = None,
+    commit_fn: Callable[..., bool | None] | None = None,
     log: Log | None = None,
 ) -> tuple[int, dict[str, Any]]:
     """Commit, push and open/update the PR for each ``changed`` unit of ``report``.
@@ -926,7 +1144,8 @@ def publish_report(
     ``report`` is what a ``--no-commit --json`` run printed; the files it lists
     must already be in ``repo_dir`` as that run left them (copied over when the
     two halves run on different machines). A unit that errored is refused, so a
-    failed re-lock never reaches a PR.
+    failed re-lock never reaches a PR. A ``changed`` unit whose files hold no change
+    here is an error: nothing was pushed that a PR could be opened from.
     """
     from .gitutils import commit_to_branch
 
@@ -944,9 +1163,15 @@ def publish_report(
             log(f"[{u['name']}] {u['status']}: nothing to publish")
             continue
         try:
-            commit_fn(
+            committed = commit_fn(
                 repo_dir, u["branch"], list(u["files"]), u["title"], base=u["base"], push=True
             )
+            if committed is False:
+                raise ValueError(
+                    f"the report calls {u['name']!r} changed, but its files hold no change "
+                    f"in this checkout ({', '.join(u['files']) or 'none listed'}); "
+                    "nothing was pushed and no PR asked for"
+                )
             u["pr"] = open_or_update_pr(
                 client,
                 branch=u["branch"],

@@ -35,7 +35,7 @@ def _released(sha, client) -> list[str]:
 
 def _rest_client(monkeypatch, *files) -> RestGitHubClient:
     client = RestGitHubClient("tok", "owner/repo")
-    monkeypatch.setattr(client, "_request", lambda method, path: list(files))
+    monkeypatch.setattr(client, "_request", lambda method, path, repo: list(files))
     return client
 
 

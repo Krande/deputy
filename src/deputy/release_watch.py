@@ -309,15 +309,28 @@ def image_target_containers(target: dict) -> list[str]:
 
 
 def render_image_pr_body(
-    name: str, current: list[str], new_ref: str, upstream_repo: str, marker: str
+    name: str,
+    current: list[str],
+    new_ref: str,
+    upstream_repo: str,
+    marker: str,
+    *,
+    release_url: str = "",
+    extra: str = "",
 ) -> str:
-    """Render the image-bump PR body (Markdown), listing what each container ran."""
+    """Render the image-bump PR body (Markdown), listing what each container ran.
+
+    ``release_url`` links the release and ``extra`` (``pr_body``) is added below it.
+    """
+    release = f"[latest release]({release_url})" if release_url else "latest release"
+    extra = f"{extra.strip()}\n\n" if extra.strip() else ""
     was = "\n".join(f"- {line}" for line in current)
     return (
         f"{marker}\n\n"
         f"Sets **{name}** to `{new_ref}`.\n\n"
         f"Currently:\n{was}\n\n"
-        f"Upstream: `{upstream_repo}` — latest release.\n\n"
+        f"Upstream: `{upstream_repo}` — {release}.\n\n"
+        f"{extra}"
         f"_Opened automatically by `deputy release-watch`._\n"
     )
 
