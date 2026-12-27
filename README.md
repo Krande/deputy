@@ -6,7 +6,7 @@ deputy and call `deputy <command>`; the logic runs and is tested **locally**
 instead of by pushing commits and reading Actions logs.
 
 ```sh
-pip install "deputy @ git+https://github.com/Krande/deputy.git@v0.8.1"
+pip install "deputy @ git+https://github.com/Krande/deputy.git@v0.13.1"
 ```
 
 ### Use it as a GitHub Action
@@ -15,7 +15,7 @@ In a workflow, prefer the action over the three steps it replaces — the ref
 **is** the pin:
 
 ```yaml
-- uses: Krande/deputy@v0.8.1
+- uses: Krande/deputy@v0.13.1
   with:
     command: pr-review
     github-token: ${{ secrets.GITHUB_TOKEN }}
@@ -23,7 +23,7 @@ In a workflow, prefer the action over the three steps it replaces — the ref
 ```
 
 ```yaml
-- uses: Krande/deputy@v0.8.1
+- uses: Krande/deputy@v0.13.1
   with:
     command: tag-on-merge
     github-token: ${{ secrets.GITHUB_TOKEN }}
@@ -32,7 +32,7 @@ In a workflow, prefer the action over the three steps it replaces — the ref
 Flag-taking commands pass them through `args`:
 
 ```yaml
-- uses: Krande/deputy@v0.8.1
+- uses: Krande/deputy@v0.13.1
   with:
     command: release-watch
     args: --all
@@ -96,7 +96,7 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.base.ref }}   # the base branch, not the PR
           fetch-depth: 0
-      - uses: Krande/deputy@v0.12.0
+      - uses: Krande/deputy@v0.13.1
         with:
           command: pr-review
           github-token: ${{ secrets.GITHUB_TOKEN }}
@@ -132,7 +132,7 @@ jobs:
       - run: |
           git config user.name "semantic-release"
           git config user.email "semantic-release@users.noreply.github.com"
-      - uses: Krande/deputy@v0.12.0
+      - uses: Krande/deputy@v0.13.1
         with:
           command: tag-on-merge
           github-token: ${{ secrets.GITHUB_TOKEN }}
@@ -143,8 +143,8 @@ jobs:
 is the PR's merge ref, a detached HEAD the version preview cannot run on. On a
 same-repo PR deputy comments and labels as before. A **fork** PR (and a
 Dependabot PR) gets a read-only `GITHUB_TOKEN`: the first write GitHub refuses
-switches deputy to read-only, the checks still run and still pass or fail the
-job, and the review is written to the job summary instead of a comment. A
+with a 403 switches deputy to read-only, the checks still run and still pass or
+fail the job, and the review is written to the job summary instead of a comment. A
 label-less fork PR is judged as if it carried the default label — the same
 default `tag-on-merge` applies when it merges.
 
@@ -244,7 +244,7 @@ a [pixi-build](https://pixi.sh/latest/build/) manifest, so one command builds an
 installs it (its runtime deps come from conda-forge):
 
 ```sh
-pixi global install deputy --git https://github.com/Krande/deputy.git --tag v0.8.1
+pixi global install deputy --git https://github.com/Krande/deputy.git --tag v0.13.1
 ```
 
 pixi builds deputy from source under its cache dir during that install. If you'd
@@ -261,7 +261,7 @@ Prefer a prebuilt install with no from-source build? Install it as a
 
 ```sh
 pixi global install uv
-uv tool install "deputy @ git+https://github.com/Krande/deputy.git@v0.8.1"
+uv tool install "deputy @ git+https://github.com/Krande/deputy.git@v0.13.1"
 uv tool update-shell          # one-time: add uv's tool dir to PATH, then reopen the shell
 ```
 
@@ -269,7 +269,7 @@ uv tool update-shell          # one-time: add uv's tool dir to PATH, then reopen
 
 | Command | What it does |
 |---|---|
-| `deputy pr-review` | Check a PR (conventional title + exactly one known `release-*` label), compute the next version for information, post/update one sticky comment, set the `review_ok` output, exit non-zero if a check fails. |
+| `deputy pr-review` | Check a PR (conventional title + exactly one of the five `release-*` labels, none mistyped), compute the next version for information, post/update one sticky comment, set the `review_ok` output, exit non-zero if a check fails. |
 | `deputy tag-on-merge` | On a push to main, find the merged PR that produced it (or read a legacy `pull_request_target` payload), then run [python-semantic-release](https://python-semantic-release.readthedocs.io/) per the release label to bump the version, tag `vX.Y.Z`, push it, and cut a GitHub Release. |
 | `deputy gitops-update` | Bump a container image reference in a gitops YAML file (comment-preserving, matching a k8s `kind`) and commit + push. |
 | `deputy release-watch` | On a schedule, check watched upstream repos for a newer release/tag than the version pinned in this repo, and open (or update) a PR bumping the pin. |
@@ -418,7 +418,8 @@ nor push access.
 | `DEPUTY_UPSTREAM_TOKEN` | anonymous | Token for `DEPUTY_UPSTREAM_API_URL` (public read is enough). |
 
 A token is dropped when the server redirects to another scheme, host or port, so a
-storage host an API links to never receives it.
+storage host an API links to never receives it. The `run` commands described below
+do not get the tokens either, unless `run_env` names them.
 
 #### Groups, follows, gates and commands
 
@@ -472,6 +473,7 @@ run = [                               # after the rewrite, before the commit
   "pixi lock --manifest-path env/pixi.toml",
   "pixi run check-env",
 ]
+# run_env = ["GH_TOKEN"]              # tokens the commands may see; default: none
 ```
 
 ```sh
@@ -510,6 +512,36 @@ deputy release-watch --all                            # every group + every ungr
   `DEPUTY_VERSION_<TARGET>` (the version the unit leaves each target at; name
   upper-cased, non-alphanumerics as `_`) and `DEPUTY_TMPDIR` (a scratch directory
   outside the checkout).
+- **`run_env`** (beside `run`) names the tokens the commands may see. They often
+  install and run the new upstream version, which nobody has reviewed yet, so by
+  default they get deputy's environment without `GH_TOKEN`, `GITHUB_TOKEN`,
+  `DEPUTY_UPSTREAM_TOKEN` and every variable a `token_env` in `deputy.toml` names.
+  Every other variable is passed on, other secrets included. When a token that is
+  set is withheld, the log names it. To pass one on:
+
+  ```toml
+  run     = ["gh release view --repo owner/app"]
+  run_env = ["GH_TOKEN"]
+  ```
+
+  A command that prints a token passed on this way puts it in the `--json` report
+  (and in the `--summary` file when the command fails). deputy masks nothing, and
+  GitHub's log masking does not cover a report saved as a file.
+
+Withholding the tokens is no sandbox. The commands run as the same user as deputy:
+
+- They may be able to read deputy's own environment, where the tokens still are.
+- `actions/checkout` leaves its token in the checkout's git configuration by
+  default (`persist-credentials`), where a command can read it. deputy pushes with
+  plain `git push` and relies on those credentials, not on `GH_TOKEN`: with
+  `persist-credentials: false`, its push fails unless you set up git access another
+  way. A `--no-commit` run does not push.
+- A git hook or git setting they leave behind takes effect in deputy's own commit
+  and push, which do have the tokens in their environment.
+
+To keep write credentials away from the commands altogether, run them with
+`--no-commit` in a job that has none, and `--publish` the result from another job
+(see below).
 
 A group is idempotent like a target: one open PR per `branch`, updated in place.
 Targets a group names are bumped through the group, not on their own, by `--all`;
@@ -535,10 +567,15 @@ deputy release-watch --publish plan.json                   # commit, push, PR ex
 - `--only` (with `--pin`): targets not named stay where they are, except
   followers, which follow their leader.
 - `--no-commit` rewrites and runs the `run` commands but commits nothing: a dry
-  run that proves the change (the re-lock solves, the checks pass).
+  run that proves the change (the re-lock solves, the checks pass). The units of
+  one run share the checkout, so each file may be changed by one unit only: a unit
+  that changes a file an earlier one changed (a pin or a lock file) is an error --
+  put the targets in one group, or run the units one at a time. When a run has
+  several units, one that errors is undone; a single one is left for looking at.
 - `--publish REPORT` commits the files a `--no-commit --json` run listed, pushes
   the branch and opens/updates the PR with the title, body and labels it
-  computed. Units that errored are refused. This splits the run across two
+  computed. Units that errored are refused, and a unit whose files hold no change
+  in the checkout (already published, or not copied over) is an error. This splits the run across two
   machines: resolve and re-lock where the channels are reachable, publish where
   the push credentials are (copy the listed files across with the report).
 - `--summary PATH` appends a Markdown table of the report (e.g.
@@ -610,8 +647,8 @@ set `labels = []`.
 
 #### Scheduled workflow (consumer side)
 
-A repo wires it up with a cron workflow that checks out, installs deputy, and
-calls `release-watch`. Generic example:
+A repo wires it up with a cron workflow that checks out and runs `release-watch`
+through the action. Generic example:
 
 ```yaml
 # .github/workflows/release-watch.yml
@@ -630,14 +667,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: Krande/deputy@v0.13.1
         with:
-          python-version: "3.12"
-      - run: pip install "deputy @ git+https://github.com/Krande/deputy.git@v0.8.1"
-      - run: deputy release-watch --all
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GITHUB_REPOSITORY: ${{ github.repository }}
+          command: release-watch
+          args: --all
+          github-token: ${{ secrets.GITHUB_TOKEN }}
 ```
 
 ## deputy.toml
@@ -696,18 +730,25 @@ a PR that never went through `pr-review`, or had its label removed, still gets
 the repo's intended behaviour). An explicit label always wins over the default —
 in particular a PR labelled `release-skip` never releases, whatever the default is.
 
-#### Labels starting with `release-` are reserved
+#### Other labels starting with `release-`
 
 deputy knows exactly five: `release-skip`, `release-auto`, `release-patch`,
-`release-minor` and `release-major`. Any other label that starts with `release-`
-(`release-skipp`, say) is taken for a mistyped one, so do not use the prefix for
-labels of your own. `pr-review` fails its label check on it, also beside a valid
-label, and names it and the valid ones in the comment. deputy never removes it, and
-it does not get the default label either, so fix it on the PR.
+`release-minor` and `release-major`. Any other label decides nothing, and deputy
+never removes it. What `pr-review` does with one that starts with `release-` depends
+on how close it is to the five:
 
-If such a PR is merged all the same, the unknown label is ignored: `tag-on-merge`
-releases by the valid label, or by the default when there is none, and adds a
-`::warning::` naming it.
+* **A near miss** is taken for a mistyped label: one letter added, missing or
+  replaced, two neighbouring letters swapped, or other upper and lower case after
+  `release-` (`release-skipp`, `release-pacth`, `release-Minor`). The label check
+  fails, also beside a valid label, and the comment names the label it is probably
+  meant to be. The PR does not get the default label, so fix it on the PR.
+* **Any other**, such as `release-notes`, only gets a warning in the comment. The PR
+  is checked, and gets the default label, as if that label were not there. This
+  includes `release-ship`, `release-auth`, `release-batch` and `release-watch`,
+  though they are one letter away from a known label.
+
+`tag-on-merge` ignores both kinds: it releases by the valid label, or by the default
+when there is none. For a near miss it adds a `::warning::` naming it.
 
 #### The default yields to an explicit label
 
@@ -776,11 +817,12 @@ key there would be handed to semantic-release.
 | `aliases` | no | `[]` | Other names `--pin` accepts for this target. |
 | `display_name` | no | `name` | How the target reads in a group's `{summary}`. |
 | `run` | no | `[]` | Commands run after the rewrite, before the commit (ungrouped target). |
+| `run_env` | no | `[]` | API token variables the `run` commands get after all, e.g. `["GH_TOKEN"]` (ungrouped target). |
 | `pr_body` | no | `""` | Text appended to the PR body. |
 | `label_on_update` | no | `true` | Re-apply `labels` when updating an open PR (they are always applied on open). |
 
-A target using `follows`, `available`, `run`, `locations`, `source` or `aliases`
-is bumped through the plan/apply engine; one using none of them keeps the
+A target using `follows`, `available`, `run`, `run_env`, `locations`, `source` or
+`aliases` is bumped through the plan/apply engine; one using none of them keeps the
 original flow, unchanged. Image targets bump alone: they cannot be in a group or
 in a `--json` / `--pin` / `--no-commit` run.
 
@@ -795,6 +837,7 @@ in a `--json` / `--pin` / `--no-commit` run.
 | `labels` | no | `["dependencies"]` | Labels for the PR. |
 | `label_on_update` | no | `true` | Re-apply `labels` when updating the open PR. |
 | `run` | no | `[]` | Commands run after the rewrite, before the commit; any failure aborts the group. |
+| `run_env` | no | `[]` | API token variables the `run` commands get after all, e.g. `["GH_TOKEN"]`. |
 | `on_waiting` | no | `hold` | `hold`: a waiting target stays, the rest move. `wait`: nothing moves while any target waits. |
 | `pr_body` | no | `""` | Text appended to the PR body. |
 
@@ -962,9 +1005,9 @@ deputy dogfoods its own CI: `pr-review.yaml` and `tag-on-pr-merge.yaml` run the
 action from this repository (`uses: ./`) against deputy's own PRs and merges, so
 releasing deputy never depends on a previous deputy release. To cut a release, merge a PR
 carrying exactly one `release-*` label (`release-patch` / `release-minor` /
-`release-major`); `tag-on-merge` then bumps the version (both `pyproject.toml`
-and `src/deputy/__init__.py`), tags `vX.Y.Z`, and publishes a GitHub Release.
-A `release-skip` PR merges without cutting a tag.
+`release-major`); `tag-on-merge` then bumps the version (`pyproject.toml`,
+`src/deputy/__init__.py` and the examples in this README), tags `vX.Y.Z`, and
+publishes a GitHub Release. A `release-skip` PR merges without cutting a tag.
 
 A PR with no `release-*` label gets the repo's default — `release-auto` unless
 `[pr_review].default_label` says otherwise. deputy's own `deputy.toml` keeps the

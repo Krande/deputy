@@ -153,9 +153,12 @@ def commit_to_branch(
     base: str = "main",
     push: bool = True,
     runner: Runner = run_checked,
-) -> None:
+) -> bool:
     """Create/reset ``branch``, stage ``paths``, commit, (optionally) push it, and
     return the checkout to ``base``.
+
+    Returns whether it committed. ``False`` means ``paths`` held no change, so
+    nothing was pushed either, and there may be no such branch to open a PR from.
 
     Used by the release-watch flow to land a dependency bump on a dedicated,
     per-target branch (one open PR per target). The branch is recreated from the
@@ -203,10 +206,17 @@ def commit_to_branch(
         runner(["git", "-C", cwd, "add", *paths])
         if _nothing_staged(cwd, runner):
             print(f"nothing to commit on {branch}: the file already holds this value")
-            return
-        runner(["git", "-C", cwd, "commit", "-m", message])
+            return False
+        try:
+            runner(["git", "-C", cwd, "commit", "-m", message])
+        except subprocess.CalledProcessError:
+            # Left in the index, these paths would go into the caller's next commit.
+            with contextlib.suppress(subprocess.CalledProcessError):
+                runner(["git", "-C", cwd, "reset", "-q", "HEAD", "--", *paths])
+            raise
         if push:
             runner(["git", "-C", cwd, "push", "--force-with-lease", "-u", "origin", branch])
+        return True
     finally:
         try:
             runner(["git", "-C", cwd, "checkout", base])
