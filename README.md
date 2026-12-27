@@ -6,7 +6,7 @@ deputy and call `deputy <command>`; the logic runs and is tested **locally**
 instead of by pushing commits and reading Actions logs.
 
 ```sh
-pip install "deputy @ git+https://github.com/Krande/deputy.git@v0.8.1"
+pip install "deputy @ git+https://github.com/Krande/deputy.git@v0.13.1"
 ```
 
 ### Use it as a GitHub Action
@@ -15,7 +15,7 @@ In a workflow, prefer the action over the three steps it replaces — the ref
 **is** the pin:
 
 ```yaml
-- uses: Krande/deputy@v0.8.1
+- uses: Krande/deputy@v0.13.1
   with:
     command: pr-review
     github-token: ${{ secrets.GITHUB_TOKEN }}
@@ -23,7 +23,7 @@ In a workflow, prefer the action over the three steps it replaces — the ref
 ```
 
 ```yaml
-- uses: Krande/deputy@v0.8.1
+- uses: Krande/deputy@v0.13.1
   with:
     command: tag-on-merge
     github-token: ${{ secrets.GITHUB_TOKEN }}
@@ -32,7 +32,7 @@ In a workflow, prefer the action over the three steps it replaces — the ref
 Flag-taking commands pass them through `args`:
 
 ```yaml
-- uses: Krande/deputy@v0.8.1
+- uses: Krande/deputy@v0.13.1
   with:
     command: release-watch
     args: --all
@@ -96,7 +96,7 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.base.ref }}   # the base branch, not the PR
           fetch-depth: 0
-      - uses: Krande/deputy@v0.12.0
+      - uses: Krande/deputy@v0.13.1
         with:
           command: pr-review
           github-token: ${{ secrets.GITHUB_TOKEN }}
@@ -132,7 +132,7 @@ jobs:
       - run: |
           git config user.name "semantic-release"
           git config user.email "semantic-release@users.noreply.github.com"
-      - uses: Krande/deputy@v0.12.0
+      - uses: Krande/deputy@v0.13.1
         with:
           command: tag-on-merge
           github-token: ${{ secrets.GITHUB_TOKEN }}
@@ -244,7 +244,7 @@ a [pixi-build](https://pixi.sh/latest/build/) manifest, so one command builds an
 installs it (its runtime deps come from conda-forge):
 
 ```sh
-pixi global install deputy --git https://github.com/Krande/deputy.git --tag v0.8.1
+pixi global install deputy --git https://github.com/Krande/deputy.git --tag v0.13.1
 ```
 
 pixi builds deputy from source under its cache dir during that install. If you'd
@@ -261,7 +261,7 @@ Prefer a prebuilt install with no from-source build? Install it as a
 
 ```sh
 pixi global install uv
-uv tool install "deputy @ git+https://github.com/Krande/deputy.git@v0.8.1"
+uv tool install "deputy @ git+https://github.com/Krande/deputy.git@v0.13.1"
 uv tool update-shell          # one-time: add uv's tool dir to PATH, then reopen the shell
 ```
 
@@ -638,8 +638,8 @@ set `labels = []`.
 
 #### Scheduled workflow (consumer side)
 
-A repo wires it up with a cron workflow that checks out, installs deputy, and
-calls `release-watch`. Generic example:
+A repo wires it up with a cron workflow that checks out and runs `release-watch`
+through the action. Generic example:
 
 ```yaml
 # .github/workflows/release-watch.yml
@@ -658,14 +658,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: Krande/deputy@v0.13.1
         with:
-          python-version: "3.12"
-      - run: pip install "deputy @ git+https://github.com/Krande/deputy.git@v0.8.1"
-      - run: deputy release-watch --all
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GITHUB_REPOSITORY: ${{ github.repository }}
+          command: release-watch
+          args: --all
+          github-token: ${{ secrets.GITHUB_TOKEN }}
 ```
 
 ## deputy.toml
@@ -992,9 +989,9 @@ deputy dogfoods its own CI: `pr-review.yaml` and `tag-on-pr-merge.yaml` run the
 action from this repository (`uses: ./`) against deputy's own PRs and merges, so
 releasing deputy never depends on a previous deputy release. To cut a release, merge a PR
 carrying exactly one `release-*` label (`release-patch` / `release-minor` /
-`release-major`); `tag-on-merge` then bumps the version (both `pyproject.toml`
-and `src/deputy/__init__.py`), tags `vX.Y.Z`, and publishes a GitHub Release.
-A `release-skip` PR merges without cutting a tag.
+`release-major`); `tag-on-merge` then bumps the version (`pyproject.toml`,
+`src/deputy/__init__.py` and the examples in this README), tags `vX.Y.Z`, and
+publishes a GitHub Release. A `release-skip` PR merges without cutting a tag.
 
 A PR with no `release-*` label gets the repo's default — `release-auto` unless
 `[pr_review].default_label` says otherwise. deputy's own `deputy.toml` keeps the
