@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import subprocess
+
 from deputy.github import Comment, GitHubError, PullRequest, Release
 
 
@@ -23,6 +25,9 @@ class FakeGitHubClient:
         self.tags: dict[str, list[str]] = {}
         self.pulls: list[PullRequest] = []
         self._next_pr = 100
+        # A bare repository standing in for the PR's remote. When set, a PR from a
+        # branch it does not have is refused, the way the API answers it.
+        self.origin: str | None = None
         # Release metadata by (repo, tag), and upstream files by (repo, ref, path).
         self.release_meta: dict[tuple[str, str], Release] = {}
         self.files: dict[tuple[str, str, str], str] = {}
@@ -118,12 +123,25 @@ class FakeGitHubClient:
         return None
 
     def create_pull_request(self, *, head: str, base: str, title: str, body: str) -> PullRequest:
+        if self.origin is not None and not self._origin_has(head):
+            raise GitHubError(
+                "POST .../pulls failed: HTTP 422 Unprocessable Entity -- "
+                "Validation Failed: head invalid",
+                status=422,
+            )
         self._next_pr += 1
         pr = PullRequest(
             self._next_pr, head, title, body, f"https://forge.test/pull/{self._next_pr}"
         )
         self.pulls.append(pr)
         return pr
+
+    def _origin_has(self, branch: str) -> bool:
+        ref = f"refs/heads/{branch}"
+        found = subprocess.run(
+            ["git", "-C", str(self.origin), "show-ref", "--verify", "--quiet", ref], check=False
+        )
+        return found.returncode == 0
 
     def update_pull_request(self, number: int, *, title: str, body: str) -> None:
         for i, pr in enumerate(self.pulls):
