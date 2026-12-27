@@ -53,7 +53,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout main (full history; deploy-key auth so the release push bypasses branch protection)
-        uses: actions/checkout@v4
+        # By commit, not by tag: a tag can be moved, and this step gets the key.
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           # The branch, not the pushed sha: the run checks out main's tip, so a
           # queued run sits on top of the previous run's release commit and its

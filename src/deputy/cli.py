@@ -198,7 +198,7 @@ def cmd_gitops_update(args: argparse.Namespace) -> int:
 # Target keys only the plan/apply engine understands. A target using any of them
 # is bumped through it even on a plain run; one using none keeps the original
 # one-target-one-PR flow, byte for byte.
-_ENGINE_TARGET_KEYS = ("follows", "available", "run", "locations", "source", "aliases")
+_ENGINE_TARGET_KEYS = ("follows", "available", "run", "run_env", "locations", "source", "aliases")
 
 
 def _uses_engine(target: dict) -> bool:
