@@ -31,9 +31,13 @@ def parse_path(path: str) -> list[str | int]:
 
 def _set_at(node: object, path: list[str | int], value: str) -> None:
     cur = node
-    for key in path[:-1]:
-        cur = cur[key]  # type: ignore[index]
-    cur[path[-1]] = value  # type: ignore[index]
+    try:
+        for key in path[:-1]:
+            cur = cur[key]  # type: ignore[index]
+        cur[path[-1]] = value  # type: ignore[index]
+    except (KeyError, IndexError, TypeError) as exc:
+        dotted = ".".join(map(str, path))
+        raise ValueError(f"image path {dotted!r} does not exist in the document") from exc
 
 
 def detect_sequence_indent(yaml_text: str) -> tuple[int, int]:
@@ -189,8 +193,8 @@ def set_image(yaml_text: str, *, kind: str, image_path: str, image: str) -> tupl
 
     Returns ``(patched_text, matched)`` where ``matched`` is the number of
     documents updated. Comments, key order, and quoting are preserved (ruamel
-    round-trip). Raises ``ValueError`` if no document of that kind is found, so a
-    typo'd kind fails loudly instead of pushing an unchanged file.
+    round-trip). Raises ``ValueError`` if no document of that kind is found, or one
+    has no such path, so a typo fails loudly instead of pushing an unchanged file.
     """
     yaml = _round_trip_yaml(yaml_text)
     docs = list(yaml.load_all(yaml_text))
@@ -198,7 +202,7 @@ def set_image(yaml_text: str, *, kind: str, image_path: str, image: str) -> tupl
 
     matched = 0
     for doc in docs:
-        if doc is None or doc.get("kind") != kind:
+        if not isinstance(doc, dict) or doc.get("kind") != kind:
             continue
         _set_at(doc, path, image)
         matched += 1

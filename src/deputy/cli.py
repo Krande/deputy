@@ -85,9 +85,11 @@ from .config import (
 )
 from .flows import create_sshkey, gitops_update, pr_review, release_watch, tag_on_merge
 from .github import RestGitHubClient
+from .gitutils import CheckoutNotRestoredError
 from .packages import release_packages
 from .release_watch import parse_pin_args
 from .release_watch_plan import (
+    IO_ERRORS,
     MODE_DRY_RUN,
     MODE_NO_COMMIT,
     MODE_PUSH,
@@ -174,10 +176,7 @@ def cmd_gitops_update(args: argparse.Namespace) -> int:
             targets = [find_target(cfg, name) for name in args.target]
         if not (args.tag or args.image):
             _fail("--target/--all needs --tag (or an explicit --image)")
-        rc = 0
-        for t in targets:
-            rc |= _bump_one(args, cfg, t)
-        return rc
+        return _bump_each(args, cfg, targets)
 
     # Ad-hoc mode: everything on the command line, no deputy.toml needed.
     missing = [
@@ -192,7 +191,29 @@ def cmd_gitops_update(args: argparse.Namespace) -> int:
     ]
     if missing:
         _fail(f"without --target/--all these are required: {', '.join(missing)}")
-    return _bump_one(args, cfg, target=None)
+    return _bump_each(args, cfg, [None])
+
+
+def _bump_each(args: argparse.Namespace, cfg: dict, targets: list[dict | None]) -> int:
+    """Bump every target; one that fails is reported by name and the others still run."""
+    names = [
+        str(t.get("name") or f"target {i}") if t is not None else args.file
+        for i, t in enumerate(targets, start=1)
+    ]
+    rc = 0
+    for i, (name, target) in enumerate(zip(names, targets, strict=True)):
+        try:
+            rc |= _bump_one(args, cfg, target)
+        except CheckoutNotRestoredError as exc:
+            # Another target's commit or push from this checkout could take it along.
+            print(f"[{name}] error: {exc}", file=sys.stderr)
+            for skipped in names[i + 1 :]:
+                print(f"[{skipped}] not run: {name} is still in the checkout", file=sys.stderr)
+            return 1
+        except (ValueError, *IO_ERRORS) as exc:
+            print(f"[{name}] error: {str(exc) or type(exc).__name__}", file=sys.stderr)
+            rc = 1
+    return rc
 
 
 # Target keys only the plan/apply engine understands. A target using any of them
@@ -334,10 +355,23 @@ def _consumer_api() -> str:
     )
 
 
+def _check_target(args: argparse.Namespace, target: dict) -> None:
+    """Raise :class:`ConfigError` for a value of a [[gitops]] table that cannot be used."""
+    for key in ("image", "file", "image_path"):
+        if not (getattr(args, key) or target.get(key)):
+            raise ConfigError(f"{key!r} is missing or empty in its [[gitops]] table")
+    for key in ("name", "image", "repo_dir", "file", "kind", "image_path", "message"):
+        if not isinstance(target.get(key, ""), str):
+            raise ConfigError(f"{key!r} must be a string, not {target[key]!r}")
+
+
 def _bump_one(args: argparse.Namespace, cfg: dict, target: dict | None) -> int:
     """Resolve one target's fields (CLI flag > deputy.toml > default) and bump it."""
     t = target or {}
+    _check_target(args, t)
     base_ref = args.image or resolve_image_ref(cfg, t["image"])
+    if not isinstance(base_ref, str):
+        raise ConfigError(f"[images] {t['image']!r} must be a string, not {base_ref!r}")
     image = compose_image(base_ref, args.tag)
     name = t.get("name", "")
     template = args.message or t.get("message") or "chore(gitops): set {kind} image to {image}"
