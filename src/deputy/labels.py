@@ -16,9 +16,12 @@ RELEASE_FORCE_FLAG: dict[str, str | None] = {
     "release-major": "--major",
 }
 
-#: Labels starting like this are deputy's. One it does not know is a mistake
-#: (``release-skipp``), never a label of the repository's own.
-RESERVED_PREFIX = "release-"
+#: What deputy's release labels start with. A repository may have others of its own
+#: (``release-notes``); see :func:`near_miss` for those that look mistyped.
+RELEASE_PREFIX = "release-"
+
+#: Ordinary words one edit away from skip, auto and patch.
+_NOT_MISTYPED = frozenset({"ship", "auth", "batch", "watch"})
 
 # Label name -> hex colour. Used to (re)create the label palette on the repo.
 LABEL_PALETTE: dict[str, str] = {
@@ -58,7 +61,9 @@ class BumpDecision:
     # (see `decide_bump`). None whenever nothing was superseded.
     superseded_default: str | None = None
     # Labels that start with "release-" but are none of the known ones. They decide
-    # nothing; the review fails on them and tag-on-merge warns.
+    # nothing. The review fails on a mistyped one (see `near_miss`) and tag-on-merge
+    # warns about it; an unknown one is only pointed out.
+    mistyped: tuple[str, ...] = ()
     unknown: tuple[str, ...] = ()
 
     @property
@@ -66,6 +71,30 @@ class BumpDecision:
         if self.multiple:
             return "multiple release-* labels"
         return self.label
+
+
+def _one_edit_apart(a: str, b: str) -> bool:
+    """At most one letter added, left out or replaced, or two neighbours swapped."""
+    same = 0
+    while same < min(len(a), len(b)) and a[same] == b[same]:
+        same += 1
+    a, b = a[same:], b[same:]
+    return a[1:] == b or a == b[1:] or a[1:] == b[1:] or (a[:2] == b[:2][::-1] and a[2:] == b[2:])
+
+
+def near_miss(label: str) -> tuple[str, ...]:
+    """The known labels an unknown ``release-*`` label is probably a mistyped form of.
+
+    Empty for a known label, and for one that resembles none of them.
+    """
+    word = label.removeprefix(RELEASE_PREFIX).lower()
+    if not label.startswith(RELEASE_PREFIX) or label in RELEASE_FORCE_FLAG or word in _NOT_MISTYPED:
+        return ()
+    return tuple(
+        known
+        for known in RELEASE_FORCE_FLAG
+        if _one_edit_apart(word, known.removeprefix(RELEASE_PREFIX))
+    )
 
 
 def decide_bump(labels: list[str], default_label: str = DEFAULT_LABEL) -> BumpDecision:
@@ -95,8 +124,8 @@ def decide_bump(labels: list[str], default_label: str = DEFAULT_LABEL) -> BumpDe
     version. Only the repo's own default is ever dropped, and only when a single
     explicit label is there to replace it.
 
-    An unknown ``release-*`` label takes no part in the decision, it is only reported
-    in ``unknown``.
+    Any other ``release-*`` label takes no part in the decision, it is only reported
+    in ``mistyped`` or ``unknown``.
 
     Caveat, stated plainly: a label set carries no author, so a PR labelled with
     the default *by hand* is indistinguishable from one deputy defaulted, and
@@ -105,10 +134,13 @@ def decide_bump(labels: list[str], default_label: str = DEFAULT_LABEL) -> BumpDe
     a resolution, not a proof.
     """
     present = tuple(label for label in labels if label in RELEASE_FORCE_FLAG)
+    mistyped = tuple(label for label in labels if near_miss(label))
     unknown = tuple(
         label
         for label in labels
-        if label.startswith(RESERVED_PREFIX) and label not in RELEASE_FORCE_FLAG
+        if label.startswith(RELEASE_PREFIX)
+        and label not in RELEASE_FORCE_FLAG
+        and label not in mistyped
     )
     if not present:
         present = (default_label,)
@@ -120,7 +152,9 @@ def decide_bump(labels: list[str], default_label: str = DEFAULT_LABEL) -> BumpDe
         effective = tuple(label for label in present if label != default_label)
 
     if len(effective) > 1:
-        return BumpDecision(False, None, effective[0], present, True, unknown=unknown)
+        return BumpDecision(False, None, effective[0], present, True, None, mistyped, unknown)
     label = effective[0]
     flag = RELEASE_FORCE_FLAG[label]
-    return BumpDecision(flag is not None, flag, label, present, False, superseded, unknown)
+    return BumpDecision(
+        flag is not None, flag, label, present, False, superseded, mistyped, unknown
+    )

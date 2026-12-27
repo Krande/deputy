@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 
-from .labels import RELEASE_FORCE_FLAG, RESERVED_PREFIX
+from .labels import RELEASE_FORCE_FLAG, near_miss
 from .pr_checks import PrChecks
 
 # Hidden HTML marker used to find-and-update the single sticky comment.
@@ -34,11 +34,13 @@ def render_body(checks: PrChecks, version_line: str, note: str | None = None) ->
         )
     else:
         source_key_line = " * ℹ️ SOURCE_KEY secret not set (only needed for automated release)"
-    if checks.unknown_labels:
+    if checks.mistyped_labels:
+        meant = dict.fromkeys(
+            known for label in checks.mistyped_labels for known in near_miss(label)
+        )
         label_line = (
-            f" * ❌ Unknown release label: {_code_list(checks.unknown_labels)}. Labels starting "
-            f"with `{RESERVED_PREFIX}` are reserved; use exactly one of "
-            f"{_code_list(RELEASE_FORCE_FLAG)}"
+            f" * ❌ Unknown release label: {_code_list(checks.mistyped_labels)}. Did you mean "
+            f"{_code_list(meant)}? Use exactly one of {_code_list(RELEASE_FORCE_FLAG)}"
         )
     elif checks.label_ok:
         label_line = " * ✅ Exactly one release label"
@@ -52,6 +54,12 @@ def render_body(checks: PrChecks, version_line: str, note: str | None = None) ->
         source_key_line,
         version_line,
     ]
+    if checks.unknown_labels:
+        lines.insert(
+            2,
+            f" * ⚠️ Not a release label deputy knows, so it decides nothing: "
+            f"{_code_list(checks.unknown_labels)}",
+        )
     if note:
         lines.append(f" * ℹ️ {note}")
     header = (
