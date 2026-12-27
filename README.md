@@ -6,7 +6,7 @@ deputy and call `deputy <command>`; the logic runs and is tested **locally**
 instead of by pushing commits and reading Actions logs.
 
 ```sh
-pip install "deputy @ git+https://github.com/Krande/deputy.git@v0.8.1"
+pip install "deputy @ git+https://github.com/Krande/deputy.git@v0.13.1"
 ```
 
 ### Use it as a GitHub Action
@@ -15,7 +15,7 @@ In a workflow, prefer the action over the three steps it replaces — the ref
 **is** the pin:
 
 ```yaml
-- uses: Krande/deputy@v0.8.1
+- uses: Krande/deputy@v0.13.1
   with:
     command: pr-review
     github-token: ${{ secrets.GITHUB_TOKEN }}
@@ -23,7 +23,7 @@ In a workflow, prefer the action over the three steps it replaces — the ref
 ```
 
 ```yaml
-- uses: Krande/deputy@v0.8.1
+- uses: Krande/deputy@v0.13.1
   with:
     command: tag-on-merge
     github-token: ${{ secrets.GITHUB_TOKEN }}
@@ -32,7 +32,7 @@ In a workflow, prefer the action over the three steps it replaces — the ref
 Flag-taking commands pass them through `args`:
 
 ```yaml
-- uses: Krande/deputy@v0.8.1
+- uses: Krande/deputy@v0.13.1
   with:
     command: release-watch
     args: --all
@@ -96,7 +96,7 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.base.ref }}   # the base branch, not the PR
           fetch-depth: 0
-      - uses: Krande/deputy@v0.12.0
+      - uses: Krande/deputy@v0.13.1
         with:
           command: pr-review
           github-token: ${{ secrets.GITHUB_TOKEN }}
@@ -132,7 +132,7 @@ jobs:
       - run: |
           git config user.name "semantic-release"
           git config user.email "semantic-release@users.noreply.github.com"
-      - uses: Krande/deputy@v0.12.0
+      - uses: Krande/deputy@v0.13.1
         with:
           command: tag-on-merge
           github-token: ${{ secrets.GITHUB_TOKEN }}
@@ -244,7 +244,7 @@ a [pixi-build](https://pixi.sh/latest/build/) manifest, so one command builds an
 installs it (its runtime deps come from conda-forge):
 
 ```sh
-pixi global install deputy --git https://github.com/Krande/deputy.git --tag v0.8.1
+pixi global install deputy --git https://github.com/Krande/deputy.git --tag v0.13.1
 ```
 
 pixi builds deputy from source under its cache dir during that install. If you'd
@@ -261,7 +261,7 @@ Prefer a prebuilt install with no from-source build? Install it as a
 
 ```sh
 pixi global install uv
-uv tool install "deputy @ git+https://github.com/Krande/deputy.git@v0.8.1"
+uv tool install "deputy @ git+https://github.com/Krande/deputy.git@v0.13.1"
 uv tool update-shell          # one-time: add uv's tool dir to PATH, then reopen the shell
 ```
 
@@ -414,7 +414,8 @@ nor push access.
 | `DEPUTY_UPSTREAM_TOKEN` | anonymous | Token for `DEPUTY_UPSTREAM_API_URL` (public read is enough). |
 
 A token is dropped when the server redirects to another scheme, host or port, so a
-storage host an API links to never receives it.
+storage host an API links to never receives it. The `run` commands described below
+do not get the tokens either, unless `run_env` names them.
 
 #### Groups, follows, gates and commands
 
@@ -468,6 +469,7 @@ run = [                               # after the rewrite, before the commit
   "pixi lock --manifest-path env/pixi.toml",
   "pixi run check-env",
 ]
+# run_env = ["GH_TOKEN"]              # tokens the commands may see; default: none
 ```
 
 ```sh
@@ -506,6 +508,36 @@ deputy release-watch --all                            # every group + every ungr
   `DEPUTY_VERSION_<TARGET>` (the version the unit leaves each target at; name
   upper-cased, non-alphanumerics as `_`) and `DEPUTY_TMPDIR` (a scratch directory
   outside the checkout).
+- **`run_env`** (beside `run`) names the tokens the commands may see. They often
+  install and run the new upstream version, which nobody has reviewed yet, so by
+  default they get deputy's environment without `GH_TOKEN`, `GITHUB_TOKEN`,
+  `DEPUTY_UPSTREAM_TOKEN` and every variable a `token_env` in `deputy.toml` names.
+  Every other variable is passed on, other secrets included. When a token that is
+  set is withheld, the log names it. To pass one on:
+
+  ```toml
+  run     = ["gh release view --repo owner/app"]
+  run_env = ["GH_TOKEN"]
+  ```
+
+  A command that prints a token passed on this way puts it in the `--json` report
+  (and in the `--summary` file when the command fails). deputy masks nothing, and
+  GitHub's log masking does not cover a report saved as a file.
+
+Withholding the tokens is no sandbox. The commands run as the same user as deputy:
+
+- They may be able to read deputy's own environment, where the tokens still are.
+- `actions/checkout` leaves its token in the checkout's git configuration by
+  default (`persist-credentials`), where a command can read it. deputy pushes with
+  plain `git push` and relies on those credentials, not on `GH_TOKEN`: with
+  `persist-credentials: false`, its push fails unless you set up git access another
+  way. A `--no-commit` run does not push.
+- A git hook or git setting they leave behind takes effect in deputy's own commit
+  and push, which do have the tokens in their environment.
+
+To keep write credentials away from the commands altogether, run them with
+`--no-commit` in a job that has none, and `--publish` the result from another job
+(see below).
 
 A group is idempotent like a target: one open PR per `branch`, updated in place.
 Targets a group names are bumped through the group, not on their own, by `--all`;
@@ -606,8 +638,8 @@ set `labels = []`.
 
 #### Scheduled workflow (consumer side)
 
-A repo wires it up with a cron workflow that checks out, installs deputy, and
-calls `release-watch`. Generic example:
+A repo wires it up with a cron workflow that checks out and runs `release-watch`
+through the action. Generic example:
 
 ```yaml
 # .github/workflows/release-watch.yml
@@ -626,14 +658,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: Krande/deputy@v0.13.1
         with:
-          python-version: "3.12"
-      - run: pip install "deputy @ git+https://github.com/Krande/deputy.git@v0.8.1"
-      - run: deputy release-watch --all
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GITHUB_REPOSITORY: ${{ github.repository }}
+          command: release-watch
+          args: --all
+          github-token: ${{ secrets.GITHUB_TOKEN }}
 ```
 
 ## deputy.toml
@@ -779,11 +808,12 @@ key there would be handed to semantic-release.
 | `aliases` | no | `[]` | Other names `--pin` accepts for this target. |
 | `display_name` | no | `name` | How the target reads in a group's `{summary}`. |
 | `run` | no | `[]` | Commands run after the rewrite, before the commit (ungrouped target). |
+| `run_env` | no | `[]` | API token variables the `run` commands get after all, e.g. `["GH_TOKEN"]` (ungrouped target). |
 | `pr_body` | no | `""` | Text appended to the PR body. |
 | `label_on_update` | no | `true` | Re-apply `labels` when updating an open PR (they are always applied on open). |
 
-A target using `follows`, `available`, `run`, `locations`, `source` or `aliases`
-is bumped through the plan/apply engine; one using none of them keeps the
+A target using `follows`, `available`, `run`, `run_env`, `locations`, `source` or
+`aliases` is bumped through the plan/apply engine; one using none of them keeps the
 original flow, unchanged. Image targets bump alone: they cannot be in a group or
 in a `--json` / `--pin` / `--no-commit` run.
 
@@ -798,6 +828,7 @@ in a `--json` / `--pin` / `--no-commit` run.
 | `labels` | no | `["dependencies"]` | Labels for the PR. |
 | `label_on_update` | no | `true` | Re-apply `labels` when updating the open PR. |
 | `run` | no | `[]` | Commands run after the rewrite, before the commit; any failure aborts the group. |
+| `run_env` | no | `[]` | API token variables the `run` commands get after all, e.g. `["GH_TOKEN"]`. |
 | `on_waiting` | no | `hold` | `hold`: a waiting target stays, the rest move. `wait`: nothing moves while any target waits. |
 | `pr_body` | no | `""` | Text appended to the PR body. |
 
@@ -965,9 +996,9 @@ deputy dogfoods its own CI: `pr-review.yaml` and `tag-on-pr-merge.yaml` run the
 action from this repository (`uses: ./`) against deputy's own PRs and merges, so
 releasing deputy never depends on a previous deputy release. To cut a release, merge a PR
 carrying exactly one `release-*` label (`release-patch` / `release-minor` /
-`release-major`); `tag-on-merge` then bumps the version (both `pyproject.toml`
-and `src/deputy/__init__.py`), tags `vX.Y.Z`, and publishes a GitHub Release.
-A `release-skip` PR merges without cutting a tag.
+`release-major`); `tag-on-merge` then bumps the version (`pyproject.toml`,
+`src/deputy/__init__.py` and the examples in this README), tags `vX.Y.Z`, and
+publishes a GitHub Release. A `release-skip` PR merges without cutting a tag.
 
 A PR with no `release-*` label gets the repo's default — `release-auto` unless
 `[pr_review].default_label` says otherwise. deputy's own `deputy.toml` keeps the

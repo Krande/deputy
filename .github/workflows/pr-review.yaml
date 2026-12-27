@@ -43,10 +43,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout base ref (full history for the version calc)
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ github.event.pull_request.base.ref }}   # never the PR head
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Review the PR (checks + sticky comment); fails if a check fails
         uses: ./
