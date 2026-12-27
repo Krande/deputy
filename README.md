@@ -269,7 +269,7 @@ uv tool update-shell          # one-time: add uv's tool dir to PATH, then reopen
 
 | Command | What it does |
 |---|---|
-| `deputy pr-review` | Check a PR (conventional title + exactly one known `release-*` label), compute the next version for information, post/update one sticky comment, set the `review_ok` output, exit non-zero if a check fails. |
+| `deputy pr-review` | Check a PR (conventional title + exactly one of the five `release-*` labels, none mistyped), compute the next version for information, post/update one sticky comment, set the `review_ok` output, exit non-zero if a check fails. |
 | `deputy tag-on-merge` | On a push to main, find the merged PR that produced it (or read a legacy `pull_request_target` payload), then run [python-semantic-release](https://python-semantic-release.readthedocs.io/) per the release label to bump the version, tag `vX.Y.Z`, push it, and cut a GitHub Release. |
 | `deputy gitops-update` | Bump a container image reference in a gitops YAML file (comment-preserving, matching a k8s `kind`) and commit + push. |
 | `deputy release-watch` | On a schedule, check watched upstream repos for a newer release/tag than the version pinned in this repo, and open (or update) a PR bumping the pin. |
@@ -721,18 +721,25 @@ a PR that never went through `pr-review`, or had its label removed, still gets
 the repo's intended behaviour). An explicit label always wins over the default —
 in particular a PR labelled `release-skip` never releases, whatever the default is.
 
-#### Labels starting with `release-` are reserved
+#### Other labels starting with `release-`
 
 deputy knows exactly five: `release-skip`, `release-auto`, `release-patch`,
-`release-minor` and `release-major`. Any other label that starts with `release-`
-(`release-skipp`, say) is taken for a mistyped one, so do not use the prefix for
-labels of your own. `pr-review` fails its label check on it, also beside a valid
-label, and names it and the valid ones in the comment. deputy never removes it, and
-it does not get the default label either, so fix it on the PR.
+`release-minor` and `release-major`. Any other label decides nothing, and deputy
+never removes it. What `pr-review` does with one that starts with `release-` depends
+on how close it is to the five:
 
-If such a PR is merged all the same, the unknown label is ignored: `tag-on-merge`
-releases by the valid label, or by the default when there is none, and adds a
-`::warning::` naming it.
+* **A near miss** is taken for a mistyped label: one letter added, missing or
+  replaced, two neighbouring letters swapped, or other upper and lower case after
+  `release-` (`release-skipp`, `release-pacth`, `release-Minor`). The label check
+  fails, also beside a valid label, and the comment names the label it is probably
+  meant to be. The PR does not get the default label, so fix it on the PR.
+* **Any other**, such as `release-notes`, only gets a warning in the comment. The PR
+  is checked, and gets the default label, as if that label were not there. This
+  includes `release-ship`, `release-auth`, `release-batch` and `release-watch`,
+  though they are one letter away from a known label.
+
+`tag-on-merge` ignores both kinds: it releases by the valid label, or by the default
+when there is none. For a near miss it adds a `::warning::` naming it.
 
 #### The default yields to an explicit label
 
