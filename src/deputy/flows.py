@@ -748,7 +748,7 @@ def release_watch(
     dry_run: bool = False,
     reader: Callable[[str], str] | None = None,
     writer: Callable[[str, str], None] | None = None,
-    commit_fn: Callable[..., None] | None = None,
+    commit_fn: Callable[..., bool | None] | None = None,
     upstream_client: GitHubClient | None = None,
     restore_fn: Callable[[str, Sequence[str]], None] | None = None,
 ) -> int:
@@ -777,6 +777,8 @@ def release_watch(
     bumps several of them produces several single-target PRs that can be reviewed
     and merged separately. ``commit_fn`` is handed ``base`` and is responsible for
     leaving the checkout there -- see :func:`deputy.gitutils.commit_to_branch`.
+    When it returns ``False`` there was nothing to commit, so no branch was pushed:
+    the target needs no PR and counts as up to date.
     """
     reader = reader or (lambda p: pathlib.Path(p).read_text(encoding="utf-8"))
     writer = writer or (lambda p, text: pathlib.Path(p).write_text(text, encoding="utf-8"))
@@ -818,7 +820,7 @@ def _watch_one(
     dry_run: bool,
     reader: Callable[[str], str],
     writer: Callable[[str, str], None],
-    commit_fn: Callable[..., None],
+    commit_fn: Callable[..., bool | None],
 ) -> int:
     if target.get("image") is not None:
         return _watch_image(
@@ -891,7 +893,7 @@ def _watch_one(
             f"[{name}] patched {count} pin(s) in {file}: {was} -> {new_version}"
             + (f" ({left} not older, left as is)" if left else "")
         )
-    commit_fn(
+    committed = commit_fn(
         repo_dir,
         branch,
         list(files),
@@ -899,6 +901,9 @@ def _watch_one(
         base=base,
         push=True,
     )
+    if committed is False:
+        print(f"[{name}] nothing to commit: {base} already holds {new_version}; no PR asked for")
+        return 0
     _open_or_update_pr(
         client, name=name, branch=branch, base=base, title=title, body=body, labels=labels
     )
@@ -915,7 +920,7 @@ def _watch_image(
     dry_run: bool,
     reader: Callable[[str], str],
     writer: Callable[[str, str], None],
-    commit_fn: Callable[..., None],
+    commit_fn: Callable[..., bool | None],
 ) -> int:
     """release-watch for an ``image`` target: containers by name, full image refs.
 
@@ -1006,7 +1011,7 @@ def _watch_image(
             continue
         writer(str(pathlib.PurePosixPath(repo_dir) / file), new_text)
         print(f"[{name}] set {count} container image(s) in {file} to {new_ref}")
-    commit_fn(
+    committed = commit_fn(
         repo_dir,
         branch,
         list(files),
@@ -1014,6 +1019,9 @@ def _watch_image(
         base=base,
         push=True,
     )
+    if committed is False:
+        print(f"[{name}] nothing to commit: {base} already holds {new_ref}; no PR asked for")
+        return 0
     _open_or_update_pr(
         client, name=name, branch=branch, base=base, title=title, body=body, labels=labels
     )

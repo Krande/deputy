@@ -531,10 +531,15 @@ deputy release-watch --publish plan.json                   # commit, push, PR ex
 - `--only` (with `--pin`): targets not named stay where they are, except
   followers, which follow their leader.
 - `--no-commit` rewrites and runs the `run` commands but commits nothing: a dry
-  run that proves the change (the re-lock solves, the checks pass).
+  run that proves the change (the re-lock solves, the checks pass). The units of
+  one run share the checkout, so each file may be changed by one unit only: a unit
+  that changes a file an earlier one changed (a pin or a lock file) is an error --
+  put the targets in one group, or run the units one at a time. When a run has
+  several units, one that errors is undone; a single one is left for looking at.
 - `--publish REPORT` commits the files a `--no-commit --json` run listed, pushes
   the branch and opens/updates the PR with the title, body and labels it
-  computed. Units that errored are refused. This splits the run across two
+  computed. Units that errored are refused, and a unit whose files hold no change
+  in the checkout (already published, or not copied over) is an error. This splits the run across two
   machines: resolve and re-lock where the channels are reachable, publish where
   the push credentials are (copy the listed files across with the report).
 - `--summary PATH` appends a Markdown table of the report (e.g.
