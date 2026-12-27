@@ -9,7 +9,10 @@ from __future__ import annotations
 
 import os
 import pathlib
+import subprocess
 from collections.abc import Callable, Sequence
+
+from ruamel.yaml.error import YAMLError
 
 from .actions_io import (
     PullRequestEvent,
@@ -25,14 +28,21 @@ from .comment import MARKER, render_body
 from .config import RELEASE_DEFAULTS, fill_template
 from .github import GitHubClient, GitHubError, upsert_sticky_comment
 from .gitops import container_images, set_container_images, set_image
-from .gitutils import commit_and_push, commit_to_branch, seed_title_commit
+from .gitutils import (
+    CheckoutNotRestoredError,
+    CheckoutState,
+    commit_and_push,
+    commit_to_branch,
+    seed_title_commit,
+)
 from .labels import (
     DEFAULT_LABEL,
     LABEL_PALETTE,
-    RESERVED_PREFIX,
+    RELEASE_FORCE_FLAG,
     SILENCE_LABEL,
     BumpDecision,
     decide_bump,
+    near_miss,
 )
 from .no_release import release_settings, release_tag_format, why_no_release
 from .packages import (
@@ -80,10 +90,11 @@ from .version import (
     version_line_for,
 )
 
-#: HTTP statuses that mean "this token may not write here". 403 is what a
+#: The HTTP status that means "this token may not write here". It is what a
 #: read-only GITHUB_TOKEN gets ("Resource not accessible by integration"): a fork
-#: PR under `pull_request`, or a Dependabot PR.
-_READ_ONLY_STATUSES = (401, 403)
+#: PR under `pull_request`, or a Dependabot PR. A 401 is not that: the API does not
+#: accept the token at all.
+_READ_ONLY_STATUS = 403
 
 
 class _PrWriter:
@@ -104,7 +115,7 @@ class _PrWriter:
         try:
             fn(*args)
         except GitHubError as exc:
-            if exc.status not in _READ_ONLY_STATUSES:
+            if exc.status != _READ_ONLY_STATUS:
                 raise
             self.read_only = True
             why = "a fork PR's token is read-only" if self.fork else "the token is read-only"
@@ -154,8 +165,9 @@ def pr_review(
     again once an explicit release-* label appears alongside it: two release-*
     labels mean no release is cut at all, so leaving its own default behind is
     how deputy would quietly suppress the release it exists to arrange. Two
-    explicit labels are left alone and still fail the check, and so is a ``release-*``
-    label deputy does not know.
+    explicit labels are left alone and still fail the check, and so is a near miss of
+    a release-* label (``release-skipp``). Any other release-* label deputy does not
+    know only gets a warning in the comment.
 
     Returns 0 when the checks pass, 1 when they fail (so the workflow step goes red).
     """
@@ -197,7 +209,8 @@ def pr_review(
     # Default a missing release-* label to the configured default (and reflect
     # it locally). Read-only, the label cannot be applied, but the decision is
     # still made as if it were -- tag-on-merge falls back to the same default.
-    if not any(label.startswith(RESERVED_PREFIX) for label in labels):
+    # A mistyped label gets no default: it has to be corrected on the PR.
+    if not any(label in RELEASE_FORCE_FLAG or near_miss(label) for label in labels):
         write("label the PR", client.add_labels, pr.number, [default_label])
         labels.append(default_label)
 
@@ -219,9 +232,10 @@ def pr_review(
 
     checks = PrChecks(
         title_ok=title_ok(pr.title),
-        label_ok=not decision.multiple and not decision.unknown,
+        label_ok=not decision.multiple and not decision.mistyped,
         has_source_key=has_source_key,
         secrets_withheld_from=secrets_withheld_from,
+        mistyped_labels=decision.mistyped,
         unknown_labels=decision.unknown,
     )
 
@@ -565,11 +579,13 @@ def tag_on_merge(
 
     decision = decide_bump(pr.labels, default_label)
     if decision.unknown:
+        print(f"Not a release label deputy knows, ignored: {', '.join(decision.unknown)}.")
+    if decision.mistyped:
         effect = "" if decision.multiple else f"; it counts as {decision.label}"
         annotate(
             "warning",
             f"PR #{pr.number} merged with a release label deputy does not know, which is "
-            f"ignored: {', '.join(decision.unknown)}{effect}.",
+            f"ignored: {', '.join(decision.mistyped)}{effect}.",
             summary_fn=summary_fn,
         )
     if decision.multiple:
@@ -674,23 +690,43 @@ def gitops_update(
     (the workflow's checkout step handles the deploy key).
 
     Returns 0 on success; raises if the kind/path don't match (fail loud rather
-    than push an unchanged file).
+    than push an unchanged file). A file that is no valid YAML or UTF-8, or has no
+    such manifest, is a ``ValueError`` that names it.
+
+    When writing, committing or pushing fails, the file, the index and the branch are
+    put back as they were before the error is raised. A commit that was not pushed
+    would otherwise travel with the next push from this checkout, and a repeated run
+    would find nothing left to commit and report success without having pushed.
+    ``CheckoutNotRestoredError`` says that putting them back failed as well.
     """
     reader = reader or (lambda p: pathlib.Path(p).read_text(encoding="utf-8"))
     writer = writer or (lambda p, text: pathlib.Path(p).write_text(text, encoding="utf-8"))
     commit_fn = commit_fn or commit_and_push
 
     full = str(pathlib.PurePosixPath(repo_dir) / file)
-    patched, matched = set_image_fn(reader(full), kind=kind, image_path=image_path, image=image)
-    writer(full, patched)
-    print(f"Patched {matched} {kind} doc(s) in {file} -> {image}")
+    try:
+        patched, matched = set_image_fn(reader(full), kind=kind, image_path=image_path, image=image)
+    except (ValueError, YAMLError) as exc:
+        raise ValueError(f"{file}: {exc}") from exc
 
-    commit_fn(
-        repo_dir,
-        [file],
-        message or f"chore(gitops): set {kind} image to {image}",
-        push=push,
-    )
+    before = CheckoutState(repo_dir, file)
+    try:
+        writer(full, patched)
+        print(f"Patched {matched} {kind} doc(s) in {file} -> {image}")
+        commit_fn(
+            repo_dir,
+            [file],
+            message or f"chore(gitops): set {kind} image to {image}",
+            push=push,
+        )
+    except Exception as exc:
+        try:
+            before.restore()
+        except (OSError, subprocess.CalledProcessError) as undo:
+            raise CheckoutNotRestoredError(
+                f"{exc}; and the change to {file} could not be taken back: {undo}"
+            ) from exc
+        raise
     return 0
 
 
@@ -748,7 +784,7 @@ def release_watch(
     dry_run: bool = False,
     reader: Callable[[str], str] | None = None,
     writer: Callable[[str, str], None] | None = None,
-    commit_fn: Callable[..., None] | None = None,
+    commit_fn: Callable[..., bool | None] | None = None,
     upstream_client: GitHubClient | None = None,
     restore_fn: Callable[[str, Sequence[str]], None] | None = None,
 ) -> int:
@@ -777,6 +813,8 @@ def release_watch(
     bumps several of them produces several single-target PRs that can be reviewed
     and merged separately. ``commit_fn`` is handed ``base`` and is responsible for
     leaving the checkout there -- see :func:`deputy.gitutils.commit_to_branch`.
+    When it returns ``False`` there was nothing to commit, so no branch was pushed:
+    the target needs no PR and counts as up to date.
     """
     reader = reader or (lambda p: pathlib.Path(p).read_text(encoding="utf-8"))
     writer = writer or (lambda p, text: pathlib.Path(p).write_text(text, encoding="utf-8"))
@@ -818,7 +856,7 @@ def _watch_one(
     dry_run: bool,
     reader: Callable[[str], str],
     writer: Callable[[str, str], None],
-    commit_fn: Callable[..., None],
+    commit_fn: Callable[..., bool | None],
 ) -> int:
     if target.get("image") is not None:
         return _watch_image(
@@ -891,7 +929,7 @@ def _watch_one(
             f"[{name}] patched {count} pin(s) in {file}: {was} -> {new_version}"
             + (f" ({left} not older, left as is)" if left else "")
         )
-    commit_fn(
+    committed = commit_fn(
         repo_dir,
         branch,
         list(files),
@@ -899,6 +937,9 @@ def _watch_one(
         base=base,
         push=True,
     )
+    if committed is False:
+        print(f"[{name}] nothing to commit: {base} already holds {new_version}; no PR asked for")
+        return 0
     _open_or_update_pr(
         client, name=name, branch=branch, base=base, title=title, body=body, labels=labels
     )
@@ -915,7 +956,7 @@ def _watch_image(
     dry_run: bool,
     reader: Callable[[str], str],
     writer: Callable[[str, str], None],
-    commit_fn: Callable[..., None],
+    commit_fn: Callable[..., bool | None],
 ) -> int:
     """release-watch for an ``image`` target: containers by name, full image refs.
 
@@ -1014,7 +1055,7 @@ def _watch_image(
             continue
         writer(str(pathlib.PurePosixPath(repo_dir) / file), new_text)
         print(f"[{name}] set {count} container image(s) in {file} to {new_ref}")
-    commit_fn(
+    committed = commit_fn(
         repo_dir,
         branch,
         list(files),
@@ -1022,6 +1063,9 @@ def _watch_image(
         base=base,
         push=True,
     )
+    if committed is False:
+        print(f"[{name}] nothing to commit: {base} already holds {new_ref}; no PR asked for")
+        return 0
     _open_or_update_pr(
         client,
         name=name,

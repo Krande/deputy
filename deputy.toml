@@ -16,7 +16,16 @@ marker = "<!-- DEPUTY_PR_BOT -->"
 # default_label = "release-auto"
 
 [release]
-# deputy keeps its version in two places, kept in lockstep: the packaging source
-# (pyproject) and the importable __version__. semantic-release bumps both.
+# deputy keeps its version in lockstep in the packaging source (pyproject), the
+# importable __version__ and the README's examples. semantic-release bumps them all.
+#
+# The README has three forms: `uses: Krande/deputy@v…`, `…/deputy.git@v…` (pip, uv)
+# and `…/deputy.git --tag v…` (pixi). `:tf` writes the tag, with its `v`. The last is
+# not just `--tag`: that would also rewrite the README's examples for other projects.
 version_toml = ["pyproject.toml:project.version"]
-version_variables = ["src/deputy/__init__.py:__version__"]
+version_variables = [
+    "src/deputy/__init__.py:__version__",
+    "README.md:Krande/deputy:tf",
+    "README.md:Krande/deputy.git:tf",
+    "README.md:Krande/deputy.git --tag:tf",
+]

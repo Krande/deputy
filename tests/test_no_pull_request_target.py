@@ -431,9 +431,10 @@ def test_list_commit_pulls_asks_the_commit_endpoint():
 
     def fake_request(method, path, body=None, repo=None):
         calls.append((method, path))
-        return [api_pr(merge_commit_sha=SHA)]
+        return [api_pr(merge_commit_sha=SHA)] if len(calls) == 1 else []
 
     client._request = fake_request  # type: ignore[method-assign]
     pulls = client.list_commit_pulls(SHA)
-    assert calls == [("GET", f"/commits/{SHA}/pulls?per_page=100")]
+    url = f"/commits/{SHA}/pulls?per_page=100&limit=100&page="
+    assert calls == [("GET", f"{url}1"), ("GET", f"{url}2")]
     assert pulls[0]["merge_commit_sha"] == SHA

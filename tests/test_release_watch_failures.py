@@ -47,8 +47,9 @@ def repo(tmp_path, monkeypatch):
 
 
 @pytest.fixture
-def client():
+def client(tmp_path):
     client = FakeGitHubClient()
+    client.origin = str(tmp_path / "origin.git")
     for name in NAMES:
         client.releases[f"owner/{name}"] = "v1.1.0"
     return client

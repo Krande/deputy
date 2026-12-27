@@ -94,7 +94,7 @@ PAGED = [
     pytest.param(
         "list_comments",
         (7,),
-        f"{REPO}/issues/7/comments?per_page=100&page=",
+        f"{REPO}/issues/7/comments?per_page=100&limit=100&page=",
         lambda n: {"id": n, "body": f"text {n}"},
         lambda n: Comment(n, f"text {n}"),
         id="comments",
@@ -102,7 +102,7 @@ PAGED = [
     pytest.param(
         "list_pr_files",
         (7,),
-        f"{REPO}/pulls/7/files?per_page=100&page=",
+        f"{REPO}/pulls/7/files?per_page=100&limit=100&page=",
         lambda n: {"filename": f"f{n}.txt", "status": "modified"},
         lambda n: f"f{n}.txt",
         id="pr-files",
@@ -110,7 +110,7 @@ PAGED = [
     pytest.param(
         "list_tags",
         ("owner/lib",),
-        f"{LIB}/tags?per_page=100&page=",
+        f"{LIB}/tags?per_page=100&limit=100&page=",
         lambda n: {"name": f"v{n}"},
         lambda n: f"v{n}",
         id="tags",
@@ -122,13 +122,13 @@ PAGED = [
 @pytest.mark.parametrize(
     "sizes",
     [
-        pytest.param([100, 100, 3], id="two-full-and-a-rest"),
+        pytest.param([100, 100, 3, 0], id="two-full-and-a-rest"),
         pytest.param([100, 100, 0], id="exactly-full-last-page"),
-        pytest.param([3], id="one-short-page"),
+        pytest.param([3, 0], id="one-short-page"),
         pytest.param([0], id="empty"),
     ],
 )
-def test_pages_are_read_up_to_the_first_short_one(
+def test_pages_are_read_until_an_empty_page(
     server, client, method, args, path, sent, returned, sizes
 ):
     start = 0
@@ -141,6 +141,7 @@ def test_pages_are_read_up_to_the_first_short_one(
 
 def test_a_comment_without_a_body_has_an_empty_one(server, client):
     server.answer([{"id": 1, "body": None}, {"id": 2}])
+    server.answer([])
     assert client.list_comments(7) == [Comment(1, ""), Comment(2, "")]
 
 
@@ -152,27 +153,25 @@ def test_a_renamed_file_counts_under_both_paths(server, client):
             {"filename": "bare.txt", "status": "renamed"},
         ]
     )
+    server.answer([])
     assert client.list_pr_files(7) == ["new.txt", "old.txt", "copy.txt", "bare.txt"]
 
 
-def test_renames_do_not_count_towards_the_page_size(server, client):
-    renamed = {"filename": "new.txt", "status": "renamed", "previous_filename": "old.txt"}
-    server.answer([renamed] * 50)
-    assert len(client.list_pr_files(7)) == 100
-    assert len(server.seen) == 1
-
-
-def test_list_labels_is_one_request(server, client):
+def test_list_labels_reads_until_an_empty_page(server, client):
     server.answer([{"name": f"label-{n}"} for n in range(100)])
+    server.answer([])
     assert client.list_labels(7) == [f"label-{n}" for n in range(100)]
-    assert server.paths == [f"{REPO}/issues/7/labels?per_page=100"]
+    path = f"{REPO}/issues/7/labels?per_page=100&limit=100&page="
+    assert server.paths == [f"{path}1", f"{path}2"]
 
 
-def test_list_commit_pulls_is_one_request(server, client):
+def test_list_commit_pulls_reads_until_an_empty_page(server, client):
     pulls = [{"number": n} for n in range(100)]
     server.answer(pulls)
+    server.answer([])
     assert client.list_commit_pulls("abc123") == pulls
-    assert server.paths == [f"{REPO}/commits/abc123/pulls?per_page=100"]
+    path = f"{REPO}/commits/abc123/pulls?per_page=100&limit=100&page="
+    assert server.paths == [f"{path}1", f"{path}2"]
 
 
 @pytest.mark.parametrize("method, arg", [("list_labels", 7), ("list_commit_pulls", "abc123")])
@@ -384,11 +383,13 @@ def test_release_by_tag_then_looks_for_a_bare_tag(server, client, answer, status
     server.answer(answer, status=status)
     server.answer([{"name": f"v0.{n}.0"} for n in range(100)])
     server.answer([{"name": "v1.0.0"}])
+    server.answer([])
     assert client.release_by_tag("owner/lib", "v1.0.0") == Release("v1.0.0")
     assert server.paths == [
         f"{LIB}/releases/tags/v1.0.0",
-        f"{LIB}/tags?per_page=100&page=1",
-        f"{LIB}/tags?per_page=100&page=2",
+        f"{LIB}/tags?per_page=100&limit=100&page=1",
+        f"{LIB}/tags?per_page=100&limit=100&page=2",
+        f"{LIB}/tags?per_page=100&limit=100&page=3",
     ]
 
 
@@ -396,8 +397,13 @@ def test_release_by_tag_is_none_for_an_unknown_tag(server, client):
     server.answer(status=404)
     # Only the exact spelling counts.
     server.answer([{"name": "1.0.0"}, {"name": "v1.0.0-rc.1"}])
+    server.answer([])
     assert client.release_by_tag("owner/lib", "v1.0.0") is None
-    assert server.paths == [f"{LIB}/releases/tags/v1.0.0", f"{LIB}/tags?per_page=100&page=1"]
+    assert server.paths == [
+        f"{LIB}/releases/tags/v1.0.0",
+        f"{LIB}/tags?per_page=100&limit=100&page=1",
+        f"{LIB}/tags?per_page=100&limit=100&page=2",
+    ]
 
 
 def test_release_by_tag_quotes_the_tag(server, client):
