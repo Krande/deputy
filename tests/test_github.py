@@ -196,7 +196,7 @@ class _FakeResponse:
 def _capture_requests(monkeypatch) -> list:
     requests: list = []
 
-    def fake_open_url(req):
+    def fake_open_url(req, **kwargs):
         requests.append(req)
         return _FakeResponse(b'{"tag_name": "v1.0.0"}')
 

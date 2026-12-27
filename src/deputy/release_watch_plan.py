@@ -31,7 +31,7 @@ import re
 import stat
 import subprocess
 import tempfile
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -74,6 +74,11 @@ MODE_PUBLISH = "publish"
 
 # How much of a failing command's output travels in the JSON / summary.
 OUTPUT_TAIL_CHARS = 6000
+
+#: deputy's own API tokens. ``run`` commands do not get them (nor what a
+#: ``token_env`` names) unless the unit's ``run_env`` does: they often install and
+#: run the new upstream version, which nobody has reviewed yet.
+API_TOKEN_VARS = ("GH_TOKEN", "GITHUB_TOKEN", "DEPUTY_UPSTREAM_TOKEN")
 
 Log = Callable[[str], None]
 RunCmd = Callable[[str, str, dict[str, str]], tuple[int, str]]
@@ -141,6 +146,7 @@ class Unit:
     pr_title: str
     labels: list[str]
     run: list[str]
+    run_env: list[str]
     on_waiting: str
     pr_body: str
     label_on_update: bool
@@ -190,6 +196,27 @@ def _str_list(value: object, what: str) -> list[str]:
     return [str(v) for v in value]
 
 
+def _run_env(table: dict, where: str) -> list[str]:
+    value = table.get("run_env", [])
+    if not isinstance(value, list) or not all(isinstance(v, str) and v.strip() for v in value):
+        raise KeyError(f"{where}: run_env must be a list of non-empty strings")
+    return list(value)
+
+
+def _token_env_names(targets: Iterable[dict]) -> set[str]:
+    """Every variable a ``token_env`` of ``targets`` names, also in a malformed table."""
+    names: set[str] = set()
+    for target in targets:
+        available = target.get("available")
+        if not isinstance(available, dict):
+            continue
+        conda = available.get("conda")
+        for table in [*(conda if isinstance(conda, list) else [conda]), available.get("image")]:
+            if isinstance(table, dict) and isinstance(table.get("token_env"), str):
+                names.add(table["token_env"])
+    return names
+
+
 def unit_for_group(group: dict, *, branch: str | None = None, title: str | None = None) -> Unit:
     name = group.get("name")
     if not name:
@@ -208,6 +235,7 @@ def unit_for_group(group: dict, *, branch: str | None = None, title: str | None 
         pr_title=title or group.get("pr_title", DEFAULT_GROUP_PR_TITLE),
         labels=_str_list(group.get("labels", DEFAULT_LABELS), f"group {name!r}: labels"),
         run=_str_list(group.get("run"), f"group {name!r}: run"),
+        run_env=_run_env(group, f"group {name!r}"),
         on_waiting=on_waiting,
         pr_body=group.get("pr_body", ""),
         label_on_update=bool(group.get("label_on_update", True)),
@@ -225,6 +253,7 @@ def unit_for_target(target: dict, *, branch: str | None = None, title: str | Non
         pr_title=title or target.get("pr_title", DEFAULT_PR_TITLE),
         labels=_str_list(target.get("labels", DEFAULT_LABELS), f"target {name!r}: labels"),
         run=_str_list(target.get("run"), f"target {name!r}: run"),
+        run_env=_run_env(target, f"target {name!r}"),
         on_waiting="wait",
         pr_body=target.get("pr_body", ""),
         label_on_update=bool(target.get("label_on_update", True)),
@@ -926,10 +955,22 @@ class ReleaseWatchEngine:
             self.writer(self._path(file), text)
         self.log(f"[{unit.name}] rewrote {', '.join(texts)}")
 
+    def _command_env(self, unit: Unit) -> dict[str, str]:
+        """deputy's environment without the tokens ``unit.run_env`` does not name."""
+        tokens = {*API_TOKEN_VARS, *_token_env_names(self.targets.values())}
+        withheld = tokens - set(unit.run_env)
+        names = sorted(name for name in withheld if self.env.get(name))
+        if names:
+            self.log(
+                f"[{unit.name}] not passed to the run commands: {', '.join(names)} "
+                "(to pass one on, name it in run_env in deputy.toml)"
+            )
+        return {name: value for name, value in self.env.items() if name not in withheld}
+
     def _run_commands(self, unit: Unit, res: UnitResult) -> None:
         if not unit.run:
             return
-        env = dict(self.env)
+        env = self._command_env(unit)
         for t in res.targets:
             version = t.to if t.status == "ok" else t.from_
             env[env_name("DEPUTY_VERSION", t.name)] = version or ""
