@@ -39,6 +39,12 @@ Flag-taking commands pass them through `args`:
     github-token: ${{ secrets.GITHUB_TOKEN }}
 ```
 
+`args` is split into words at spaces and line breaks, with quotes and backslashes
+as in a shell, but no shell reads it: `$VAR`, `$(...)`, backticks, globs, `~`, `;`,
+`|` and redirects reach deputy as plain text. To insert a value, use a `${{ }}`
+expression: `--summary "${{ github.step_summary }}"` instead of
+`--summary "$GITHUB_STEP_SUMMARY"`.
+
 Why this and not `pip install` in a `run:` step:
 
 * **One version per call site, where tooling can see it.** A version inside a
@@ -581,7 +587,8 @@ deputy release-watch --publish plan.json                   # commit, push, PR ex
   machines: resolve and re-lock where the channels are reachable, publish where
   the push credentials are (copy the listed files across with the report).
 - `--summary PATH` appends a Markdown table of the report (e.g.
-  `$GITHUB_STEP_SUMMARY`). `--branch` / `--title` override a single unit's.
+  `$GITHUB_STEP_SUMMARY` in a `run:` step; in the action's `args` it is
+  `${{ github.step_summary }}`). `--branch` / `--title` override a single unit's.
 
 Exit status: 1 when any unit errored, else 0 (waiting is not an error).
 
