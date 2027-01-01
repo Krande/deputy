@@ -144,6 +144,46 @@ class CheckoutState:
             os.replace(lock, self._index)
 
 
+#: Checkouts that could not leave the commit made in them -> that commit.
+_STUCK: dict[str, str] = {}
+
+
+def _changes(cwd: str, *what: str) -> dict[str, str]:
+    """The files ``git diff <what>`` lists, each with its status letter."""
+    cmd = ["git", "-C", cwd, "diff", "--name-status", "--no-renames", "-z", *what, "--"]
+    fields = os.fsdecode(subprocess.run(cmd, check=False, capture_output=True).stdout).split("\0")
+    return dict(zip(fields[1::2], fields[::2], strict=False))
+
+
+def _let_go_of_edits(cwd: str, start: str, added: Sequence[str], runner: Runner) -> bool:
+    """Make the files whose content is not the one just committed ordinary edits of ``start``.
+
+    Such a file was staged and then edited again, or staged as deleted and kept. git
+    refuses to leave the commit with it, or overwrites it when it is an ignored one.
+    HEAD moves to a commit without these files, which no branch gets; the files
+    themselves are not touched. Returns whether there were any. The ``added`` files
+    were committed as they are, so a commit of these alone needs no closer look.
+    """
+    committed = _changes(cwd, start, "HEAD")
+    if committed.keys() <= set(added):
+        return False
+    edited = committed.keys() & _changes(cwd).keys()
+    deleted = [path for path, status in committed.items() if status == "D"]
+    if deleted:
+        root = _git_output(cwd, "rev-parse", "--show-toplevel") or cwd
+        full = {path: os.path.join(root, path) for path in deleted}
+        edited |= {p for p in deleted if os.path.isfile(full[p]) or os.path.islink(full[p])}
+    if not edited:
+        return False
+    specs = [f":(top,literal){path}" for path in sorted(edited)]
+    runner(["git", "-C", cwd, "reset", "-q", start, "--", *specs])
+    tree = _git_output(cwd, "write-tree")
+    commit = tree and _git_output(cwd, "commit-tree", tree, "-p", "HEAD", "-m", "deputy: return")
+    if commit:
+        runner(["git", "-C", cwd, "update-ref", "--no-deref", "HEAD", commit])
+    return True
+
+
 def commit_to_branch(
     cwd: str,
     branch: str,
@@ -175,7 +215,23 @@ def commit_to_branch(
     into its own PR. The observed damage: a PR titled as one target's bump also
     contained an unrelated target's, and merging it landed a bump nobody had
     reviewed under that title.
+
+    A file that was staged and then edited again is committed as staged, and keeps
+    the later content in the checkout. When ``base`` cannot be checked out, the
+    checkout goes back to where it started and the error is raised. Should that fail
+    too, the next call refuses to commit on top of this one's commit (``ValueError``).
     """
+    checkout = os.path.realpath(cwd)
+    stuck = _STUCK.pop(checkout, None)
+    if stuck and _git_output(cwd, "rev-parse", "HEAD") == stuck:
+        _STUCK[checkout] = stuck
+        raise ValueError(
+            f"git could not leave the commit made before this one ({stuck[:10]}), so {branch} "
+            f"would contain it too; nothing was committed (`git checkout {base}`, then run again)"
+        )
+    start, _, start_ref = (
+        _git_output(cwd, "rev-parse", "HEAD", "--symbolic-full-name", "HEAD") or ""
+    ).partition("\n")
     runner(["git", "-C", cwd, "config", "user.email", "deputy-bot@users.noreply.github.com"])
     runner(["git", "-C", cwd, "config", "user.name", "deputy"])
     # Teach the lease what it is leasing. `--force-with-lease` compares against
@@ -218,13 +274,26 @@ def commit_to_branch(
             runner(["git", "-C", cwd, "push", "--force-with-lease", "-u", "origin", branch])
         return True
     finally:
+        leave = ["git", "-C", cwd, "checkout"]
+        with contextlib.suppress(subprocess.CalledProcessError):
+            if start and _let_go_of_edits(cwd, start, paths, runner):
+                leave.append("-q")  # no warning about the commit that is left behind
         try:
-            runner(["git", "-C", cwd, "checkout", base])
+            runner([*leave, base])
         except subprocess.CalledProcessError:
             # `base` cannot be checked out (no such branch here, say). Going back to
             # where this started serves the same purpose: a caller that carries on
             # with its next target must not branch from this one's commit.
-            runner(["git", "-C", cwd, "checkout", "-"])
+            start_branch = start_ref.removeprefix("refs/heads/")
+            back = [start_branch, "--"]
+            if start_branch in ("HEAD", branch):  # detached, or the branch that just moved
+                back = ["--detach", start]
+            with contextlib.suppress(subprocess.CalledProcessError):
+                runner([*leave, *(back if start else ["-"])])
+            # Asked of git: a failing post-checkout hook fails a checkout that was made.
+            head = _git_output(cwd, "rev-parse", "HEAD")
+            if head and head != start:
+                _STUCK[checkout] = head
             raise
 
 

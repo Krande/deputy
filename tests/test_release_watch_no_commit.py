@@ -422,8 +422,7 @@ def test_a_file_edited_again_after_staging_is_committed_as_staged(co, mode):
     _git(co.work, "add", "notes.txt")
     co.write("notes.txt", "staged\nedited\n")
     units, log = _run_and_publish(co, mode, ["true"])
-    # The edit on top keeps git from leaving the bump branch, which is pushed by then.
-    assert _statuses(units) == ["error"] and co.prs() == []
+    assert _statuses(units) == ["changed"] and co.prs() == ["lib-a"]
     assert co.pushed() == {"lib-a": {"a.txt": "lib-a==1.1.0", "notes.txt": "staged"}}
     assert units[0]["files"] == ["a.txt", "notes.txt"]
     assert len(_named(log)) == 1 and "notes.txt" in _named(log)[0]

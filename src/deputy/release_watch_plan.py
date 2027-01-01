@@ -511,7 +511,12 @@ def _git_names(repo_dir: str, *what: str) -> set[str]:
     return set(out.decode("utf-8", "replace").split("\0")) - {""}
 
 
-def _edits_line(unit: str, paths: Iterable[str]) -> str:
+def _has_edits(repo_dir: str) -> bool:
+    cmd = ["git", "-C", repo_dir, "status", "--porcelain", "--untracked-files=no"]
+    return bool(subprocess.run(cmd, check=False, capture_output=True).stdout)
+
+
+def edits_line(unit: str, paths: Iterable[str]) -> str:
     return (
         f"[{unit}] had uncommitted changes before the run, which are part of "
         f"the commit: {', '.join(sorted(paths))}"
@@ -522,13 +527,26 @@ class StagedEdits:
     """What is staged beside a unit's ``files``: ``git commit`` takes that along.
 
     Taken right before the commit, as only the first one after the staging gets it.
+    ``unwritten`` says that ``files`` are still as the run found them: then those
+    with uncommitted changes, staged or not, count as well.
     """
 
-    def __init__(self, repo_dir: str, files: Iterable[str]) -> None:
+    def __init__(self, repo_dir: str, files: Iterable[str], *, unwritten: bool = False) -> None:
         self._dir = repo_dir
-        self._paths = _git_names(repo_dir, "--cached", "HEAD") - {
-            pathlib.PurePath(os.path.normpath(file)).as_posix() for file in files
-        }
+        self._paths: set[str] = set()
+        staged, edited = set(), set()
+        if not unwritten:
+            staged = _git_names(repo_dir, "--cached", "HEAD")
+        elif _has_edits(repo_dir):
+            staged = _git_names(repo_dir, "--cached", "HEAD")
+            edited = _git_names(repo_dir, "HEAD")
+        if staged or edited:
+            # git names files from the root of the repository, `files` are below repo_dir.
+            cmd = ["git", "-C", repo_dir, "rev-parse", "--show-prefix"]
+            out = subprocess.run(cmd, check=False, capture_output=True).stdout
+            prefix = os.fsdecode(out).rstrip("\n")
+            own = {pathlib.PurePath(os.path.normpath(prefix + f)).as_posix() for f in files}
+            self._paths = (staged - own) | (edited & own)
         self._head = ""
         if self._paths:
             cmd = ["git", "-C", repo_dir, "rev-parse", "HEAD"]
@@ -981,7 +999,7 @@ class ReleaseWatchEngine:
             # A command may have taken the edits back: then the commit has none.
             edited &= _git_names(self.repo_dir, "HEAD")
         if edited:
-            self.log(_edits_line(unit.name, edited))
+            self.log(edits_line(unit.name, edited))
             res.body = name_edits(res.body, sorted(edited))
 
     @staticmethod
@@ -1142,7 +1160,7 @@ class ReleaseWatchEngine:
                 # Also after an error: the commit may have been made, and pushed.
                 edits = staged.committed_to(unit.branch)
                 if edits:
-                    self.log(_edits_line(unit.name, edits))
+                    self.log(edits_line(unit.name, edits))
                     res.files = [*res.files, *edits]
                     res.body = name_edits(res.body, edits)
             if committed is False:
@@ -1335,7 +1353,7 @@ def publish_report(
             finally:
                 edits = staged.committed_to(u["branch"])
                 if edits:
-                    log(_edits_line(u["name"], edits))
+                    log(edits_line(u["name"], edits))
                     u["files"] = [*u["files"], *edits]
                     u["body"] = name_edits(u["body"], edits)
             if committed is False:

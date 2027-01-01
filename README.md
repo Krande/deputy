@@ -361,8 +361,14 @@ loud (non-zero exit) rather than silently doing nothing.
 no version (`nightly`), a missing file or a failed git command is printed with the
 target's name, the remaining targets and groups still run, and the exit status is 1.
 Files the failed target had already rewritten are put back, so its changes cannot
-end up in the next target's PR. A mistake in `deputy.toml` itself (a missing or
+end up in the next target's PR. If git cannot leave a target's commit again, the
+targets after it are refused instead of being built on top of it. A mistake in `deputy.toml` itself (a missing or
 contradictory key) still ends the run.
+
+**Uncommitted edits.** What is staged before the run goes into the first commit made.
+A file edited again after staging is committed as staged, and the later edit stays in
+the checkout. Edits in the files a target rewrites are committed with the bump. The log
+and the PR body name the files whose edits a commit took along.
 
 **One pin in several files.** Where the same pattern has to be bumped across
 more than one file, give the target a `files` list instead of `file`: all of
