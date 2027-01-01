@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 
 import pytest
@@ -11,7 +12,12 @@ from deputy import cli
 from deputy.flows import release_watch
 from deputy.github import GitHubError
 from deputy.gitutils import commit_to_branch
-from deputy.release_watch_plan import ReleaseWatchEngine, run_units, unit_for_target
+from deputy.release_watch_plan import (
+    ReleaseWatchEngine,
+    publish_report,
+    run_units,
+    unit_for_target,
+)
 from fakes import FakeGitHubClient
 
 SHARED = "lib-a==1.0.0\n# one\n# two\n# three\nlib-b==1.0.0\n"
@@ -229,6 +235,310 @@ def test_what_a_command_staged_goes_to_its_own_units_branch(co):
     assert co.publish() == 0
     assert list(co.pushed()["lib-a"]) == ["a.txt"]
     assert "moved.txt" in _git(co.origin, "ls-tree", "--name-only", "-r", co.client.pulls[1].head)
+
+
+def test_file_changed_before_and_again_by_run_is_included_in_single_unit_no_commit(co):
+    co.write("all.lock", "dirty\n")
+    co.write("notes.txt", "edited\n")
+    rc, units = co.plan({"file": "a.txt", "run": ["echo relocked >> all.lock"]})
+    assert rc == 0
+    assert units[0]["files"] == ["a.txt", "all.lock"]
+    assert co.publish() == 0
+    assert co.pushed() == {
+        "lib-a": {"a.txt": "lib-a==1.1.0", "all.lock": "dirty\nrelocked"},
+    }
+    assert co.read("notes.txt") == "edited\n"
+
+
+def test_file_changed_before_and_again_by_run_is_included_in_multi_unit_no_commit(co):
+    co.write("all.lock", "dirty\n")
+    co.write("notes.txt", "edited\n")
+    rc, units = co.plan(
+        {"file": "a.txt", "run": ["echo relocked >> all.lock"]},
+        {"file": "b.txt"},
+    )
+    assert rc == 0
+    assert [u["files"] for u in units] == [["a.txt", "all.lock"], ["b.txt"]]
+    assert co.publish() == 0
+    assert co.pushed() == {
+        "lib-a": {"a.txt": "lib-a==1.1.0", "all.lock": "dirty\nrelocked"},
+        "lib-b": {"b.txt": "lib-b==1.1.0"},
+    }
+    assert co.read("notes.txt") == "edited\n"
+
+
+def test_file_changed_before_and_again_by_run_in_push_mode_and_restored_on_failure(co):
+    co.write("all.lock", "dirty\n")
+    co.write("notes.txt", "edited\n")
+
+    failing_target = {**TARGET, "run": ["echo broken >> all.lock; exit 2"]}
+    fail_engine = ReleaseWatchEngine(
+        {"lib-a": failing_target}, co.client, repo_dir=str(co.work), log=lambda _: None
+    )
+    rc, fail_report = run_units([unit_for_target(failing_target)], fail_engine)
+    assert rc == 1 and fail_report["units"][0]["status"] == "error"
+    assert co.read("all.lock") == "dirty\n"
+    assert co.read("notes.txt") == "edited\n"
+    assert co.pushed() == {}
+
+    ok_target = {**TARGET, "run": ["echo relocked >> all.lock"]}
+    ok_engine = ReleaseWatchEngine(
+        {"lib-a": ok_target}, co.client, repo_dir=str(co.work), log=lambda _: None
+    )
+    rc, ok_report = run_units([unit_for_target(ok_target)], ok_engine)
+    assert rc == 0
+    assert ok_report["units"][0]["files"] == ["a.txt", "all.lock"]
+    assert co.pushed() == {
+        "lib-a": {"a.txt": "lib-a==1.1.0", "all.lock": "dirty\nrelocked"},
+    }
+    assert co.read("notes.txt") == "edited\n"
+
+
+# ── files that were changed before the run, in both modes ─────────────────────
+
+MODES = pytest.mark.parametrize("mode", ["push", "no-commit"])
+UNITS = pytest.mark.parametrize("several", [False, True], ids=["one-unit", "two-units"])
+
+
+def _engine_run(co, mode, *runs):
+    """One unit for lib-a, lib-b with these commands; returns (units, log lines)."""
+    targets = [
+        {
+            "name": name,
+            "repo": f"owner/{name}",
+            "file": f"{name[-1]}.txt",
+            "pattern": f"{name}==([0-9.]+)",
+            "run": run,
+        }
+        for name, run in zip(("lib-a", "lib-b"), runs, strict=False)
+    ]
+    log = []
+    engine = ReleaseWatchEngine(
+        {t["name"]: t for t in targets},
+        co.client,
+        repo_dir=str(co.work),
+        mode=mode,
+        log=log.append,
+    )
+    _, co.report = run_units([unit_for_target(t) for t in targets], engine)
+    return co.report["units"], log
+
+
+def _publish_if_needed(co, mode):
+    if mode == "no-commit":
+        assert co.publish() == 0
+
+
+@MODES
+@UNITS
+def test_an_untracked_file_that_changes_during_the_run_stays_out(co, mode, several):
+    name = "rün log.txt"
+    co.write(name, "before\n")
+    co.write("mine.txt", "mine\n")
+    runs = [[f"echo {x} >> '{name}'; echo {x} > {x}.lock; git add -A"] for x in "ab"]
+    units, log = _engine_run(co, mode, *runs[: 1 + several])
+    assert [u["files"] for u in units] == [["a.txt", "a.lock"], ["b.txt", "b.lock"]][: 1 + several]
+    named = [line for line in log if name in line and "] $ " not in line]
+    assert len(named) == len(units) and all("untracked before the run" in x for x in named)
+    _publish_if_needed(co, mode)
+    for x, files in zip("ab", co.pushed().values(), strict=False):
+        assert files == {f"{x}.lock": x, f"{x}.txt": f"lib-{x}==1.1.0"}
+    assert len(co.pushed()) == len(units)
+    assert co.read(name) == "before\na\n" + "b\n" * several
+    assert co.read("mine.txt") == "mine\n"
+    _git(co.work, "config", "core.quotePath", "false")
+    assert co.status() == ["?? mine.txt", f'?? "{name}"']
+
+
+@MODES
+@UNITS
+def test_earlier_edits_that_get_committed_are_named(co, mode, several):
+    co.write("a.txt", "lib-a==1.0.0\n# edited\n")
+    co.write("all.lock", "edited\n")
+    co.write("notes.txt", "edited\n")
+    units, log = _engine_run(co, mode, *[["echo more >> all.lock"], []][: 1 + several])
+    assert units[0]["files"] == ["a.txt", "all.lock"]
+    (line,) = [line for line in log if "uncommitted changes" in line]
+    assert line.startswith("[lib-a]") and line.endswith(": a.txt, all.lock")
+    _publish_if_needed(co, mode)
+    body = co.client.pulls[0].body
+    assert body == units[0]["body"]
+    assert "Had uncommitted changes before the run" in body
+    assert "- `a.txt`\n- `all.lock`\n" in body and "notes.txt" not in body
+    assert co.pushed()["lib-a"] == {
+        "a.txt": "lib-a==1.1.0\n# edited",
+        "all.lock": "edited\nmore",
+    }
+    assert co.read("notes.txt") == "edited\n"
+    assert all("uncommitted" not in pr.body for pr in co.client.pulls[1:])
+
+
+def _run_and_publish(co, mode, *runs):
+    """Like `_engine_run`, with the --publish half for no-commit; (units, log) of the last."""
+    units, log = _engine_run(co, mode, *runs)
+    if mode == "push":
+        return units, log
+    assert not any("notes" in line for line in log)
+    log = []
+    _, out = publish_report(co.report, co.client, repo_dir=str(co.work), log=log.append)
+    return out["units"], log
+
+
+def _named(log):
+    return [line for line in log if "had uncommitted changes" in line]
+
+
+@MODES
+@UNITS
+@pytest.mark.parametrize("pin_edited", [False, True], ids=["clean-pin", "edited-pin"])
+def test_a_staged_edit_is_named_on_the_unit_whose_commit_takes_it(co, mode, several, pin_edited):
+    if pin_edited:
+        co.write("a.txt", "lib-a==1.0.0\n# edited\n")
+    co.write("all.lock", "unstaged\n")
+    co.write("notes.txt", "staged\n")
+    co.write("nöw file.txt", "new\n")
+    _git(co.work, "add", "notes.txt", "nöw file.txt")
+    units, log = _run_and_publish(co, mode, *[["true"], ["true"]][: 1 + several])
+    assert _statuses(units) == ["changed"] * len(units)
+    assert units[0]["files"] == ["a.txt", "notes.txt", "nöw file.txt"]
+    first, *rest = co.client.pulls
+    assert first.body == units[0]["body"]
+    assert first.body.count("Had uncommitted changes before the run") == 1
+    assert first.body.count("- `notes.txt`\n") == first.body.count("- `nöw file.txt`\n") == 1
+    assert ("- `a.txt`\n" in first.body) is pin_edited
+    assert "all.lock" not in first.body
+    (line,) = [line for line in _named(log) if "notes.txt" in line]
+    assert line.startswith("[lib-a]") and line.endswith(": notes.txt, nöw file.txt")
+    assert _git(co.origin, "show", f"{first.head}:notes.txt") == "staged"
+    # The next commit does not get it, and says nothing.
+    assert all("uncommitted" not in pr.body for pr in rest)
+    assert [u["files"] for u in units[1:]] == [["b.txt"]] * several
+    assert co.read("all.lock") == "unstaged\n"
+
+
+@MODES
+def test_a_file_edited_again_after_staging_is_committed_as_staged(co, mode):
+    co.write("notes.txt", "staged\n")
+    _git(co.work, "add", "notes.txt")
+    co.write("notes.txt", "staged\nedited\n")
+    units, log = _run_and_publish(co, mode, ["true"])
+    # The edit on top keeps git from leaving the bump branch, which is pushed by then.
+    assert _statuses(units) == ["error"] and co.prs() == []
+    assert co.pushed() == {"lib-a": {"a.txt": "lib-a==1.1.0", "notes.txt": "staged"}}
+    assert units[0]["files"] == ["a.txt", "notes.txt"]
+    assert len(_named(log)) == 1 and "notes.txt" in _named(log)[0]
+    assert co.read("notes.txt") == "staged\nedited\n"
+
+
+@MODES
+def test_a_staged_edit_is_not_named_when_the_commit_fails(co, mode):
+    co.write("notes.txt", "staged\n")
+    _git(co.work, "add", "notes.txt")
+    _hook(co, "commit-msg", '! grep -q lib-a "$1"')
+    units, log = _run_and_publish(co, mode, ["true"], ["true"])
+    assert _statuses(units) == ["error", "changed"]
+    assert units[0]["files"] == ["a.txt"] and "uncommitted" not in units[0]["body"]
+    (line,) = _named(log)
+    assert line.startswith("[lib-b]") and "- `notes.txt`" in co.client.pulls[0].body
+
+
+@MODES
+def test_an_edit_the_command_takes_back_is_not_named(co, mode):
+    co.write("notes.txt", "staged\n")
+    _git(co.work, "add", "notes.txt")
+    _, log = _engine_run(co, mode, ["echo notes > notes.txt"])
+    _publish_if_needed(co, mode)
+    assert co.pushed() == {"lib-a": {"a.txt": "lib-a==1.1.0"}}
+    assert _named(log) == [] and "uncommitted" not in co.client.pulls[0].body
+
+
+def test_an_untracked_pin_file_is_committed_without_a_note(co):
+    _git(co.work, "rm", "-q", "--cached", "a.txt")
+    _git(co.work, "commit", "-qm", "chore: untrack")
+    units, log = _engine_run(co, "push", ["true"])
+    assert units[0]["files"] == ["a.txt"] and list(co.pushed()["lib-a"]) == ["a.txt"]
+    assert "uncommitted" not in units[0]["body"] and not any("untracked" in x for x in log)
+
+
+def test_an_untracked_file_an_earlier_unit_made_is_still_a_shared_one(co):
+    units, _ = _engine_run(co, "no-commit", ["echo a > new.lock"], ["echo b >> new.lock"])
+    assert _statuses(units) == ["changed", "error"]
+    assert "new.lock was already changed by target 'lib-a'" in units[1]["error"]
+    assert co.read("new.lock") == "a\n"
+
+
+@MODES
+def test_an_ignored_file_the_command_adds_is_committed(co, mode):
+    co.write(".git/info/exclude", "*.gen\n")
+    co.write("mine.gen", "mine\n")
+    units, _ = _engine_run(co, mode, ["echo x > out.gen; git add -f out.gen"])
+    assert units[0]["files"] == ["a.txt", "out.gen"]
+    _publish_if_needed(co, mode)
+    assert co.pushed() == {"lib-a": {"a.txt": "lib-a==1.1.0", "out.gen": "x"}}
+
+
+@MODES
+@UNITS
+def test_a_bump_in_the_second_of_the_checkout_is_not_lost(co, mode, several, monkeypatch):
+    # Same size and same time as the file git has in its index, which is as old.
+    monkeypatch.setenv("GIT_OPTIONAL_LOCKS", "0")  # `git status` would renew the index
+    then = 1_700_000_000
+    _git(co.work, "config", "core.trustctime", "false")
+    for path in (p for p in co.work.iterdir() if p.is_file()):
+        os.utime(path, (then, then))
+    _git(co.work, "update-index", "-q", "--really-refresh")
+    os.utime(co.work / ".git" / "index", (then, then))
+    runs = [[f"touch -d @{then} {x}.txt; echo {x} > {x}.lock; git add -A"] for x in "ab"]
+    _engine_run(co, mode, *runs[: 1 + several])
+    _publish_if_needed(co, mode)
+    assert co.pushed()["lib-a"] == {"a.lock": "a", "a.txt": "lib-a==1.1.0"}
+
+
+REMAKE = (
+    "rm tool.sh link.txt; echo x > tool.sh; echo x > link.txt; echo x > all.lock; "
+    "chmod 444 tool.sh; git mv notes.txt moved.txt; git add -A"
+)
+
+
+def _hook(co, name, script):
+    path = co.work / ".git" / "hooks" / name
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(f"#!/bin/sh\n{script}\n")
+    path.chmod(0o755)
+
+
+@UNITS
+@pytest.mark.parametrize("fails", ["command", "commit", "push"])
+def test_a_failed_unit_in_push_mode_puts_mode_links_and_deletions_back(co, fails, several):
+    co.write("tool.sh", "tool\n")
+    (co.work / "tool.sh").chmod(0o755)
+    (co.work / "link.txt").symlink_to("notes.txt")
+    (co.work / "all.lock").unlink()
+    before = co.status()
+    if fails == "commit":
+        _hook(co, "commit-msg", '! grep -q lib-a "$1"')
+    elif fails == "push":
+        _hook(co, "pre-push", "! git log -1 --format=%s | grep -q lib-a")
+    runs = [[REMAKE + ("; exit 1" if fails == "command" else "")], ["true"]]
+    units, _ = _engine_run(co, "push", *runs[: 1 + several])
+    assert _statuses(units) == ["error", "changed"][: 1 + several]
+    assert "not put back" not in units[0]["error"]
+    assert co.read("tool.sh") == "tool\n"
+    assert (co.work / "tool.sh").stat().st_mode & 0o777 == 0o755
+    assert (co.work / "link.txt").is_symlink() and co.read("link.txt") == "notes\n"
+    assert co.status() == before
+    assert co.pushed() == ({"lib-b": {"b.txt": "lib-b==1.1.0"}} if several else {})
+
+
+def test_a_failed_push_from_another_branch_leaves_base_as_it_is(co):
+    _git(co.work, "checkout", "-q", "-b", "topic")
+    co.write("a.txt", "lib-a==1.0.0\n# topic\n")
+    _git(co.work, "commit", "-qam", "chore: topic")
+    _hook(co, "pre-push", "! git log -1 --format=%s | grep -q lib-a")
+    units, _ = _engine_run(co, "push", ["echo x > new.txt"])
+    assert _statuses(units) == ["error"]
+    assert _git(co.work, "branch", "--show-current") == "main"
+    assert co.status() == [] and co.read("a.txt") == "lib-a==1.0.0\n"
 
 
 # ── a failed unit leaves the checkout as it was ───────────────────────────────

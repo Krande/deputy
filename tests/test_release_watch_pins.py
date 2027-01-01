@@ -173,6 +173,155 @@ def test_a_prerelease_the_forge_calls_latest_still_counts(bump):
     assert res.files == {"a.txt": "lib-a==2.0.0-rc1\n"}
 
 
+@pytest.mark.parametrize(
+    ("pin", "tags", "release", "expected"),
+    [
+        ("2.0.0-rc1", ["v1.0.0", "v2.0.0-rc1", "v2.0.0-rc2"], "v1.0.0", "2.0.0-rc2"),
+        ("2.0.0-rc1", ["v1.0.0", "v2.0.0-rc1", "v2.0.0-rc2", "v2.0.0"], "v2.0.0", "2.0.0"),
+        ("1.0.0", ["v1.0.0", "v2.0.0-rc1", "v2.0.0-rc2"], "v1.0.0", "1.0.0"),
+    ],
+)
+def test_prerelease_pin_moves_past_an_older_stable_release(bump, pin, tags, release, expected):
+    res = bump({"a.txt": f"lib-a=={pin}\n"}, _client(tags, release=release))
+    assert res.rc == 0
+    assert res.files == {"a.txt": f"lib-a=={expected}\n"}
+
+
+def test_prerelease_pin_with_stable_release_reads_prerelease_metadata_over_http(
+    tmp_path, monkeypatch
+):
+    import http.server
+    import json
+    import threading
+
+    from deputy.github import RestGitHubClient
+
+    monkeypatch.setenv("no_proxy", "127.0.0.1")
+    answers = {
+        "/repos/owner/lib-a/releases/latest": {
+            "tag_name": "v1.0.0",
+            "html_url": "https://forge.test/r/v1.0.0",
+            "published_at": "2026-01-01T00:00:00Z",
+        },
+        "/repos/owner/lib-a/tags?per_page=100&limit=100&page=1": [
+            {"name": "v2.0.0-rc.2"},
+            {"name": "v2.0.0-rc.1"},
+            {"name": "v1.0.0"},
+        ],
+        "/repos/owner/lib-a/tags?per_page=100&limit=100&page=2": [],
+        "/repos/owner/lib-a/releases/tags/v2.0.0-rc.2": {
+            "tag_name": "v2.0.0-rc.2",
+            "prerelease": True,
+            "html_url": "https://forge.test/r/v2.0.0-rc.2",
+            "published_at": "2026-06-01T00:00:00Z",
+        },
+    }
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            body = json.dumps(answers[self.path]).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args) -> None:
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True).start()
+    try:
+        (tmp_path / "a.txt").write_text("lib-a==2.0.0-rc.1\n", encoding="utf-8")
+        target = _target(["a.txt"])
+        upstream = RestGitHubClient(
+            "", "owner/consumer", api=f"http://127.0.0.1:{server.server_port}"
+        )
+        engine = ReleaseWatchEngine(
+            {"lib-a": target},
+            FakeGitHubClient(),
+            upstream_client=upstream,
+            repo_dir=str(tmp_path),
+            mode="dry-run",
+            log=lambda _: None,
+            env={},
+        )
+        rc, report = run_units([unit_for_target(target)], engine)
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    assert rc == 0
+    (resolved,) = report["units"][0]["targets"]
+    assert resolved["status"] == "ok"
+    assert resolved["to"] == "2.0.0-rc.2"
+    assert resolved["tag"] == "v2.0.0-rc.2"
+    assert resolved["url"] == "https://forge.test/r/v2.0.0-rc.2"
+    assert resolved["date"] == "2026-06-01T00:00:00Z"
+
+
+def test_prerelease_pin_with_stable_release_accepts_bare_prerelease_tag_over_http(
+    tmp_path, monkeypatch
+):
+    import http.server
+    import json
+    import threading
+
+    from deputy.github import RestGitHubClient
+
+    monkeypatch.setenv("no_proxy", "127.0.0.1")
+    answers = {
+        "/repos/owner/lib-a/releases/latest": (200, {"tag_name": "v1.0.0"}),
+        "/repos/owner/lib-a/tags?per_page=100&limit=100&page=1": (
+            200,
+            [{"name": "v2.0.0-rc.2"}, {"name": "v2.0.0-rc.1"}, {"name": "v1.0.0"}],
+        ),
+        "/repos/owner/lib-a/tags?per_page=100&limit=100&page=2": (200, []),
+        "/repos/owner/lib-a/releases/tags/v2.0.0-rc.2": (404, {"message": "Not Found"}),
+    }
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            status, payload = answers[self.path]
+            body = json.dumps(payload).encode()
+            self.send_response(status)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args) -> None:
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True).start()
+    try:
+        (tmp_path / "a.txt").write_text("lib-a==2.0.0-rc.1\n", encoding="utf-8")
+        target = _target(["a.txt"])
+        upstream = RestGitHubClient(
+            "", "owner/consumer", api=f"http://127.0.0.1:{server.server_port}"
+        )
+        engine = ReleaseWatchEngine(
+            {"lib-a": target},
+            FakeGitHubClient(),
+            upstream_client=upstream,
+            repo_dir=str(tmp_path),
+            mode="dry-run",
+            log=lambda _: None,
+            env={},
+        )
+        rc, report = run_units([unit_for_target(target)], engine)
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    assert rc == 0
+    (resolved,) = report["units"][0]["targets"]
+    assert resolved["status"] == "ok"
+    assert resolved["to"] == "2.0.0-rc.2"
+    assert resolved["tag"] == "v2.0.0-rc.2"
+    assert resolved["url"] is None
+    assert resolved["date"] is None
+
+
 # -- several matches -------------------------------------------------------------
 
 
@@ -337,13 +486,25 @@ def test_a_tag_template_suffix_does_not_make_the_pin_a_prerelease(capsys, pin, e
 SLIM = "{version}-slim"
 
 
-@pytest.mark.parametrize("template", [SLIM, "v{version}-slim", "{version}_slim"])
+@pytest.mark.parametrize(
+    "template",
+    [SLIM, "v{version}-slim", "{version}_slim", "release-{version}", "py312-{version}-slim"],
+)
 def test_containers_on_the_latest_with_the_template_suffix_are_up_to_date(capsys, template):
     ref = f"{IMAGE}:{template.replace('{version}', '2.0.0')}"
     res = _bump_images([ref, ref], _client(["v2.0.0"]), capsys, tag_template=template)
     assert res.untouched
     assert res.files == {"pod.yaml": _manifest(ref, ref)}
     assert "up to date (running 2.0.0, latest 2.0.0)" in res.log
+
+
+def test_image_prerelease_pin_moves_past_an_older_stable_release(capsys):
+    client = _client(["v1.0.0", "v2.0.0-rc1", "v2.0.0-rc2"], release="v1.0.0")
+    res = _bump_images(
+        [f"{IMAGE}:release-2.0.0-rc1"], client, capsys, tag_template="release-{version}"
+    )
+    assert res.rc == 0
+    assert res.files == {"pod.yaml": _manifest(f"{IMAGE}:release-2.0.0-rc2")}
 
 
 def test_only_the_container_behind_is_raised_with_the_template_suffix(capsys):

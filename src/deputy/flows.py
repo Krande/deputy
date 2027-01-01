@@ -63,9 +63,11 @@ from .release_watch import (
     find_all_pinned,
     image_target_containers,
     is_newer,
+    is_prerelease,
     none_found,
     normalize_version,
     oldest_version,
+    parse_version,
     pick_latest_tag,
     release_pin,
     render_image_pr_body,
@@ -737,12 +739,20 @@ def latest_upstream_version(
 
     Returns the raw tag string (e.g. ``"v1.2.3"``) or None when the upstream repo
     has neither a release nor a semver-shaped tag. Among tags, a pre-release counts
-    only when ``pinned`` is one; what the forge calls the latest release always does.
+    only when ``pinned`` is one (tags are checked then too, as ``/releases/latest``
+    skips pre-releases); what the forge calls the latest release always does.
     """
     release = client.latest_release(repo)
-    if release is not None:
+    if release is not None and not is_prerelease(pinned):
         return release.tag_name
-    return pick_latest_tag(client.list_tags(repo), pinned)
+    tag = pick_latest_tag(client.list_tags(repo), pinned)
+    if release is not None and (
+        tag is None
+        or parse_version(release.tag_name) is None
+        or not is_newer(tag, release.tag_name)
+    ):
+        return release.tag_name
+    return tag
 
 
 class _TargetWrites:
