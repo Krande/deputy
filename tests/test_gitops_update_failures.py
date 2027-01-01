@@ -102,6 +102,10 @@ def _breakage(work, kind):
         return _config(work, two={"image_path": '"spec.initContainers.0.image"'}), (
             "two.yaml: image path 'spec.initContainers.0.image' does not exist"
         )
+    if kind == "missing last key":
+        return _config(work, two={"image_path": '"spec.containers.0.imgae"'}), (
+            "two.yaml: image path 'spec.containers.0.imgae' does not exist"
+        )
     if kind == "path through a scalar":
         return _config(work, two={"image_path": '"kind.name.image"'}), "'kind.name.image'"
     if kind == "index out of range":
@@ -131,6 +135,7 @@ KINDS = (
     "directory",
     "no matching kind",
     "no matching path",
+    "missing last key",
     "path through a scalar",
     "index out of range",
     "invalid yaml",

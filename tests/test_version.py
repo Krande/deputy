@@ -215,6 +215,26 @@ def test_prepare_does_not_stage_files_that_did_not_change():
     assert staged == ["stale.json"]
 
 
+def test_prepare_writes_and_stages_lockfile_when_only_inner_version_is_old(tmp_path):
+    lock = tmp_path / "package-lock.json"
+    lock.write_text(
+        '{\n  "name": "example-app",\n  "version": "0.38.0",\n  "lockfileVersion": 3,\n'
+        '  "packages": {\n    "": {\n      "name": "example-app",\n      "version": "0.35.1"\n'
+        "    }\n  }\n}\n",
+        encoding="utf-8",
+    )
+    staged = []
+    prepare_json_versions(
+        [str(lock)],
+        "cfg",
+        None,
+        noop_runner=lambda c: cp("0.38.0"),
+        stage_fn=staged.extend,
+    )
+    assert staged == [str(lock)]
+    assert '"0.35.1"' not in lock.read_text(encoding="utf-8")
+
+
 def test_prepare_propagates_a_declaration_failure():
     def boom(path, version):
         raise JsonVersionError("a.json: no such file")

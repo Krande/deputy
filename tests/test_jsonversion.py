@@ -270,6 +270,44 @@ def test_bump_file_is_a_no_op_when_already_at_the_target_version(tmp_path):
     assert p.stat().st_mtime_ns == before  # not rewritten at all
 
 
+@pytest.mark.parametrize("lockfile_version", [2, 3])
+def test_bump_file_writes_lockfile_when_only_inner_version_is_old(tmp_path, lockfile_version):
+    doc = {
+        "name": "example-app",
+        "version": NEW,
+        "lockfileVersion": lockfile_version,
+        "requires": True,
+        "packages": {
+            "": {
+                "name": "example-app",
+                "version": OLD,
+                "dependencies": {"pkg-a": "^1.0.0"},
+            },
+            **_dependency_tree(10),
+        },
+    }
+    initial = _npm_dump(doc)
+    p = tmp_path / "package-lock.json"
+    p.write_bytes(initial.encode("utf-8"))
+
+    update = bump_file(p, NEW)
+
+    written = p.read_bytes().decode("utf-8")
+    parsed = json.loads(written)
+    assert update.changed
+    assert update.old_version == OLD
+    assert update.new_version == NEW
+    assert parsed["version"] == NEW
+    assert parsed["packages"][""]["version"] == NEW
+    assert {k: v for k, v in parsed["packages"].items() if k != ""} == {
+        k: v for k, v in doc["packages"].items() if k != ""
+    }
+    assert (
+        sum(1 for a, b in zip(initial.splitlines(), written.splitlines(), strict=True) if a != b)
+        == 1
+    )
+
+
 # ── failure modes: loud, and naming the file ──────────────────────────────────
 
 
