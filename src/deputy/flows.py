@@ -7,6 +7,7 @@ CLI wires the real ones; tests wire fakes.
 
 from __future__ import annotations
 
+import functools
 import os
 import pathlib
 import subprocess
@@ -75,7 +76,14 @@ from .release_watch import (
     replace_pinned,
     target_files,
 )
-from .release_watch_plan import git_restore, put_back, uncommitted_copies
+from .release_watch_plan import (
+    StagedEdits,
+    edits_line,
+    git_restore,
+    name_edits,
+    put_back,
+    uncommitted_copies,
+)
 from .sshkey import key_basename, keygen_argv, resolve_email, unique_path
 from .tags import (
     level_given,
@@ -928,6 +936,7 @@ def _watch_one(
         print(f"[{name}] would bump {current} -> {new_version} on {branch} (dry-run)")
         return 0
 
+    edits = StagedEdits(repo_dir, files, unwritten=True)
     for file, was in zip(files, pinned, strict=True):
         new_text, count = replace_pinned(texts[file], pattern, new_version, only_older=True)
         if count == 0:
@@ -939,14 +948,11 @@ def _watch_one(
             f"[{name}] patched {count} pin(s) in {file}: {was} -> {new_version}"
             + (f" ({left} not older, left as is)" if left else "")
         )
-    committed = commit_fn(
-        repo_dir,
-        branch,
-        list(files),
-        f"chore({name}): bump {current} -> {new_version}",
-        base=base,
-        push=True,
+    message = f"chore({name}): bump {current} -> {new_version}"
+    commit = functools.partial(
+        commit_fn, repo_dir, branch, list(files), message, base=base, push=True
     )
+    committed, body = _commit_naming_edits(commit, edits, name, branch, body)
     if committed is False:
         print(f"[{name}] nothing to commit: {base} already holds {new_version}; no PR asked for")
         return 0
@@ -1058,6 +1064,7 @@ def _watch_image(
         pin = release_pin(image, release_image, template)
         return pin is not None and not is_newer(new_version, pin)
 
+    edits = StagedEdits(repo_dir, files, unwritten=True)
     for file in files:
         new_text, count = set_container_images(texts[file], containers, new_ref, keep=keep)
         if count == 0:
@@ -1065,14 +1072,11 @@ def _watch_image(
             continue
         writer(str(pathlib.PurePosixPath(repo_dir) / file), new_text)
         print(f"[{name}] set {count} container image(s) in {file} to {new_ref}")
-    committed = commit_fn(
-        repo_dir,
-        branch,
-        list(files),
-        f"chore({name}): set image to {new_ref}",
-        base=base,
-        push=True,
+    message = f"chore({name}): set image to {new_ref}"
+    commit = functools.partial(
+        commit_fn, repo_dir, branch, list(files), message, base=base, push=True
     )
+    committed, body = _commit_naming_edits(commit, edits, name, branch, body)
     if committed is False:
         print(f"[{name}] nothing to commit: {base} already holds {new_ref}; no PR asked for")
         return 0
@@ -1087,6 +1091,21 @@ def _watch_image(
         label_on_update=bool(target.get("label_on_update", True)),
     )
     return 0
+
+
+def _commit_naming_edits(
+    commit: Callable[[], bool | None], edits: StagedEdits, name: str, branch: str, body: str
+) -> tuple[bool | None, str]:
+    """Commit; returns the answer, and ``body`` naming the earlier edits it took along."""
+    try:
+        committed = commit()
+    finally:
+        # Also after an error: the commit may have been made, and pushed.
+        edited = edits.committed_to(branch)
+        if edited:
+            print(edits_line(name, edited))
+            body = name_edits(body, edited)
+    return committed, body
 
 
 def _open_or_update_pr(
