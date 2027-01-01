@@ -375,6 +375,35 @@ def test_pin_latest_means_not_forced(world):
     assert _targets(report)["app"]["forced"] is False
 
 
+def test_pin_latest_with_only_raises_named_target_and_holds_others(world):
+    eng = world.engine(MODE_DRY_RUN, pins={"app": "latest"}, only=True)
+    _, report = run_units([unit_for_group(GROUP)], eng)
+    t = _targets(report)
+    assert t["app"]["status"] == "ok"
+    assert t["app"]["to"] == "1.1.0"
+    assert t["app"]["forced"] is False
+    assert t["kernel"]["status"] == "ok" and t["kernel"]["to"] == "0.6.0"
+    assert t["plugin-a"]["status"] == "not-newer"
+    assert "held: not named by --pin (--only)" in t["plugin-a"]["notes"]
+
+    # Also works through a target alias on a conda target, and does not downgrade.
+    eng_alias = world.engine(MODE_DRY_RUN, pins={"plugin-a-ui": "latest"}, only=True)
+    _, report_alias = run_units([unit_for_group(GROUP)], eng_alias)
+    ta = _targets(report_alias)
+    assert ta["plugin-a"]["status"] == "ok"
+    assert ta["plugin-a"]["to"] == "2.1.0"
+    assert ta["plugin-a"]["forced"] is False
+    assert ta["app"]["status"] == "not-newer"
+    assert "held: not named by --pin (--only)" in ta["app"]["notes"]
+    assert ta["kernel"]["status"] == "not-newer"
+
+    world.client.releases["owner/app"] = "v0.9.0"
+    eng_older = world.engine(MODE_DRY_RUN, pins={"app": "latest"}, only=True)
+    _, report_older = run_units([unit_for_group(GROUP)], eng_older)
+    assert _targets(report_older)["app"]["status"] == "not-newer"
+    assert "not downgrading" in _targets(report_older)["app"]["notes"][0]
+
+
 def test_forced_downgrade_is_allowed_and_noted(world):
     world.client.tags["owner/app"].append("v0.9.0")
     _upstream_app(world.client, "0.9.0", "0.5.0", ">=0.5.0,<0.6")

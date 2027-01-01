@@ -276,14 +276,17 @@ def release_pin(
     repository or registry (a development build, say), or a tag that is not a
     version, such as ``latest`` or ``sha-abc1234``.
 
-    What ``tag_template`` writes after the version (``{version}-slim``) is taken off
-    first: ``2.0.0-slim`` is version 2.0.0, not a pre-release of it. A tag without
-    that suffix is read as it stands, so its absence alone never makes a bump.
+    What ``tag_template`` writes before and after the version (``app-{version}-slim``)
+    is taken off first: ``app-2.0.0-slim`` is version 2.0.0, not another tag or a
+    pre-release of it. A tag without that prefix or suffix is read as it stands, so
+    its absence alone never makes a bump.
     """
     repo, tag = split_image_ref(image_ref)
     if repo != release_image or tag is None:
         return None
-    tag = tag.removesuffix(tag_template.partition("{version}")[2])
+    prefix, sep, suffix = tag_template.partition("{version}")
+    if sep:
+        tag = tag.removeprefix(prefix).removesuffix(suffix)
     if parse_version(tag) is None:
         return None
     return normalize_version(tag)

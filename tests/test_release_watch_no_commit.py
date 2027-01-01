@@ -231,6 +231,63 @@ def test_what_a_command_staged_goes_to_its_own_units_branch(co):
     assert "moved.txt" in _git(co.origin, "ls-tree", "--name-only", "-r", co.client.pulls[1].head)
 
 
+def test_file_changed_before_and_again_by_run_is_included_in_single_unit_no_commit(co):
+    co.write("all.lock", "dirty\n")
+    co.write("notes.txt", "edited\n")
+    rc, units = co.plan({"file": "a.txt", "run": ["echo relocked >> all.lock"]})
+    assert rc == 0
+    assert units[0]["files"] == ["a.txt", "all.lock"]
+    assert co.publish() == 0
+    assert co.pushed() == {
+        "lib-a": {"a.txt": "lib-a==1.1.0", "all.lock": "dirty\nrelocked"},
+    }
+    assert co.read("notes.txt") == "edited\n"
+
+
+def test_file_changed_before_and_again_by_run_is_included_in_multi_unit_no_commit(co):
+    co.write("all.lock", "dirty\n")
+    co.write("notes.txt", "edited\n")
+    rc, units = co.plan(
+        {"file": "a.txt", "run": ["echo relocked >> all.lock"]},
+        {"file": "b.txt"},
+    )
+    assert rc == 0
+    assert [u["files"] for u in units] == [["a.txt", "all.lock"], ["b.txt"]]
+    assert co.publish() == 0
+    assert co.pushed() == {
+        "lib-a": {"a.txt": "lib-a==1.1.0", "all.lock": "dirty\nrelocked"},
+        "lib-b": {"b.txt": "lib-b==1.1.0"},
+    }
+    assert co.read("notes.txt") == "edited\n"
+
+
+def test_file_changed_before_and_again_by_run_in_push_mode_and_restored_on_failure(co):
+    co.write("all.lock", "dirty\n")
+    co.write("notes.txt", "edited\n")
+
+    failing_target = {**TARGET, "run": ["echo broken >> all.lock; exit 2"]}
+    fail_engine = ReleaseWatchEngine(
+        {"lib-a": failing_target}, co.client, repo_dir=str(co.work), log=lambda _: None
+    )
+    rc, fail_report = run_units([unit_for_target(failing_target)], fail_engine)
+    assert rc == 1 and fail_report["units"][0]["status"] == "error"
+    assert co.read("all.lock") == "dirty\n"
+    assert co.read("notes.txt") == "edited\n"
+    assert co.pushed() == {}
+
+    ok_target = {**TARGET, "run": ["echo relocked >> all.lock"]}
+    ok_engine = ReleaseWatchEngine(
+        {"lib-a": ok_target}, co.client, repo_dir=str(co.work), log=lambda _: None
+    )
+    rc, ok_report = run_units([unit_for_target(ok_target)], ok_engine)
+    assert rc == 0
+    assert ok_report["units"][0]["files"] == ["a.txt", "all.lock"]
+    assert co.pushed() == {
+        "lib-a": {"a.txt": "lib-a==1.1.0", "all.lock": "dirty\nrelocked"},
+    }
+    assert co.read("notes.txt") == "edited\n"
+
+
 # ── a failed unit leaves the checkout as it was ───────────────────────────────
 
 

@@ -53,6 +53,7 @@ from .release_watch import (
     find_all_pinned,
     find_pinned,
     is_newer,
+    is_prerelease,
     none_found,
     normalize_version,
     oldest_version,
@@ -352,7 +353,9 @@ def uncommitted_copies(repo_dir: str, paths: Sequence[str]) -> dict[str, bytes]:
 
 def put_back(repo_dir: str, copies: dict[str, bytes]) -> None:
     for path, content in copies.items():
-        pathlib.Path(repo_dir, path).write_bytes(content)
+        full = pathlib.Path(repo_dir, path)
+        full.parent.mkdir(parents=True, exist_ok=True)
+        full.write_bytes(content)
 
 
 def _file_state(path: pathlib.Path) -> tuple[str, bytes, int] | None:
@@ -593,7 +596,7 @@ class ReleaseWatchEngine:
 
         if follows:
             candidate = self._follow(target, follows, forced, r)
-        elif self.only and self.pins and not r.forced:
+        elif self.only and self.pins and r.name not in self.pins:
             r.to = r.from_
             r.notes.append("held: not named by --pin (--only)")
             return
@@ -636,15 +639,21 @@ class ReleaseWatchEngine:
                 raise ResolveError(f"{repo} has no release or tag {forced}")
         else:
             rel = self.upstream.latest_release(repo)
-            if rel is None:
+            if rel is None or is_prerelease(r.from_):
                 tag = pick_latest_tag(self.upstream.list_tags(repo), r.from_)
-                if tag is None:
-                    r.to = r.from_
-                    r.notes.append(
-                        none_found(f"no upstream release or semver tag on {repo}", r.from_)
+                if tag is not None and (
+                    rel is None
+                    or (parse_version(rel.tag_name) is not None and is_newer(tag, rel.tag_name))
+                ):
+                    rel = (
+                        self.upstream.release_by_tag(repo, tag) or Release(tag)
+                        if rel is not None or is_prerelease(tag)
+                        else Release(tag)
                     )
-                    return None
-                rel = Release(tag)
+            if rel is None:
+                r.to = r.from_
+                r.notes.append(none_found(f"no upstream release or semver tag on {repo}", r.from_))
+                return None
         r.tag, r.url, r.date = rel.tag_name, rel.url, rel.date
         return normalize_version(rel.tag_name)
 
@@ -828,22 +837,37 @@ class ReleaseWatchEngine:
             self._apply_apart(unit, res, moving)
             return res
 
-        baseline: set[str] | None = None
+        before: dict[str, tuple[str, bytes, int] | None] | None = None
         copies: dict[str, bytes] = {}
+        pin_paths = {self._git_path(file) for file in rewritten}
         try:
-            copies = uncommitted_copies(self.repo_dir, rewritten)
             baseline = self.changed_files(self.repo_dir)
+            copies = uncommitted_copies(self.repo_dir, [*rewritten, *baseline])
+            before = {path: _file_state(pathlib.Path(self.repo_dir, path)) for path in baseline}
             self._write(unit, self._rewritten(moving))
             self._run_commands(unit, res)
-            extra = sorted(self.changed_files(self.repo_dir) - baseline - set(rewritten))
+            extra = sorted(
+                path
+                for path in self.changed_files(self.repo_dir) - pin_paths
+                if path not in before
+                or _file_state(pathlib.Path(self.repo_dir, path)) != before[path]
+            )
         except (ResolveError, ValueError, *IO_ERRORS) as exc:
             res.status, res.error = "error", str(exc)
             self.log(f"[{unit.name}] error: {res.error}")
-            if self.mode == MODE_PUSH and baseline is not None:
+            if self.mode == MODE_PUSH and before is not None:
                 # Leave nothing behind for the next unit's branch to pick up.
-                touched = set(rewritten) | (self.changed_files(self.repo_dir) - baseline)
+                touched = set(rewritten) | {
+                    path
+                    for path in self.changed_files(self.repo_dir) | before.keys()
+                    if path not in before
+                    or _file_state(pathlib.Path(self.repo_dir, path)) != before[path]
+                }
                 self.restore(self.repo_dir, sorted(touched))
-                put_back(self.repo_dir, copies)
+                put_back(self.repo_dir, {p: c for p, c in copies.items() if p in touched})
+                for path in touched & before.keys():
+                    if before[path] is None:
+                        pathlib.Path(self.repo_dir, path).unlink(missing_ok=True)
             return res
         res.files = rewritten + extra
 
@@ -853,8 +877,9 @@ class ReleaseWatchEngine:
         self._publish(res)
         if res.status == "error":
             # A commit that failed leaves the changes staged in the checkout.
+            restored = set(res.files) | {self._git_path(f) for f in res.files}
             self.restore(self.repo_dir, sorted(res.files))
-            put_back(self.repo_dir, copies)
+            put_back(self.repo_dir, {p: c for p, c in copies.items() if p in restored})
         return res
 
     def _apply_apart(self, unit: Unit, res: UnitResult, moving: list[TargetResult]) -> None:
@@ -897,7 +922,7 @@ class ReleaseWatchEngine:
         self._bumped_by.update({t.name: label for t in moving})
         # Only what this unit changed: a later one may change the other pin files.
         res.files = [file for file, path in pin_files.items() if path in touched]
-        res.files += sorted(touched - snapshot.states.keys())
+        res.files += sorted((touched & self.changed_files(self.repo_dir)) - set(pin_files.values()))
         self.log(f"[{unit.name}] applied, not committed (--no-commit)")
 
     def _refuse_shared_pins(self, moving: list[TargetResult], texts: dict[str, str]) -> None:
