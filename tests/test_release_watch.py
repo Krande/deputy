@@ -6,6 +6,7 @@ import pytest
 
 from deputy.release_watch import (
     compare_versions,
+    find_all_pinned,
     find_pinned,
     is_newer,
     normalize_version,
@@ -156,3 +157,19 @@ def test_oldest_version_picks_the_lowest_by_semver():
 def test_oldest_version_raises_on_an_unparseable_pin():
     with pytest.raises(ValueError):
         oldest_version(["1.2.3", "latest"])
+
+
+def test_unmatched_optional_capture_group_raises_value_error():
+    pattern = r"lib(?:==(\S+))?"
+    with pytest.raises(ValueError, match="without capturing group 1"):
+        find_pinned("lib\n", pattern)
+    with pytest.raises(ValueError, match="without capturing group 1"):
+        find_all_pinned("lib\n", pattern)
+    with pytest.raises(ValueError, match="without capturing group 1"):
+        replace_pinned("lib\n", pattern, "1.1.0")
+    with pytest.raises(ValueError, match="without capturing group 1"):
+        replace_pinned("lib\n", pattern, "1.1.0", only_older=True)
+    # When the optional group DOES match, it still works normally.
+    assert find_pinned("lib==1.0.0\n", pattern) == "1.0.0"
+    assert find_all_pinned("lib==1.0.0\n", pattern) == ["1.0.0"]
+    assert replace_pinned("lib==1.0.0\n", pattern, "1.1.0") == ("lib==1.1.0\n", 1)
