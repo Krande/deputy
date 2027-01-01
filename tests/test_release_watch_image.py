@@ -71,6 +71,28 @@ def test_release_pin_reads_the_version_of_the_release_image():
     assert release_pin("ghcr.io/example/app:v1.2.3", RELEASE_IMAGE) == "1.2.3"
 
 
+def test_release_pin_strips_tag_template_prefix_and_suffix():
+    assert (
+        release_pin("ghcr.io/example/app:release-1.2.3", RELEASE_IMAGE, "release-{version}")
+        == "1.2.3"
+    )
+    assert release_pin("ghcr.io/example/app:app-v1.2.3", RELEASE_IMAGE, "app-v{version}") == "1.2.3"
+    assert (
+        release_pin(
+            "ghcr.io/example/app:py312-2.0.0-rc.1-slim",
+            RELEASE_IMAGE,
+            "py312-{version}-slim",
+        )
+        == "2.0.0-rc.1"
+    )
+    assert (
+        release_pin("ghcr.io/example/app:1.2.3", RELEASE_IMAGE, "release-{version}-slim") == "1.2.3"
+    )
+    assert (
+        release_pin("ghcr.io/example/app:other-1.2.3", RELEASE_IMAGE, "release-{version}") is None
+    )
+
+
 def test_release_pin_is_none_off_the_release_image():
     assert release_pin(DEV_IMAGE, RELEASE_IMAGE) is None  # another registry
     assert release_pin("ghcr.io/example/app:sha-abc1234", RELEASE_IMAGE) is None  # not a version
@@ -302,6 +324,25 @@ def test_tag_template_shapes_the_written_tag():
     files = _files()
     _run(_target(tag_template="v{version}"), files)
     assert "image: ghcr.io/example/app:v1.3.0" in files["repo/deploy/worker.yaml"]
+
+
+def test_prefixed_tag_template_recognises_current_older_and_newer_release_images():
+    template = "release-{version}"
+    up_to_date = _files(
+        api=_on_release(API, "release-1.3.0"),
+        worker=_on_release(WORKER, "release-1.3.0"),
+    )
+    rc, client, commits = _run(_target(tag_template=template), dict(up_to_date))
+    assert rc == 0 and commits == [] and client.pulls == []
+
+    older = _files(
+        api=_on_release(API, "release-1.2.3"),
+        worker=_on_release(WORKER, "release-2.0.0"),
+    )
+    rc, client, commits = _run(_target(tag_template=template, on_other_image="skip"), older)
+    assert rc == 0 and len(commits) == 1 and len(client.pulls) == 1
+    assert older["repo/deploy/api.yaml"].count("image: ghcr.io/example/app:release-1.3.0") == 2
+    assert "image: ghcr.io/example/app:release-2.0.0" in older["repo/deploy/worker.yaml"]
 
 
 def test_a_container_found_in_no_file_fails_before_writing():

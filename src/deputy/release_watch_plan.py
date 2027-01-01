@@ -24,6 +24,7 @@ pytest without a network or a repository.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import http.client
 import os
 import pathlib
@@ -53,6 +54,7 @@ from .release_watch import (
     find_all_pinned,
     find_pinned,
     is_newer,
+    is_prerelease,
     none_found,
     normalize_version,
     oldest_version,
@@ -355,12 +357,18 @@ def put_back(repo_dir: str, copies: dict[str, bytes]) -> None:
         pathlib.Path(repo_dir, path).write_bytes(content)
 
 
-def _file_state(path: pathlib.Path) -> tuple[str, bytes, int] | None:
-    """What ``path`` is and holds, to compare and to put back; None when absent."""
+def _file_state(path: pathlib.Path, *, digest: bool = False) -> tuple[str, bytes, int] | None:
+    """What ``path`` is and holds, to compare and to put back; None when absent.
+
+    With ``digest``, a hash stands in for the content: enough to compare.
+    """
     try:
         mode = path.lstat().st_mode
         if stat.S_ISLNK(mode):
             return "link", os.fsencode(os.readlink(path)), 0
+        if stat.S_ISREG(mode) and digest:
+            with path.open("rb") as fh:
+                return "file", hashlib.file_digest(fh, "sha256").digest(), stat.S_IMODE(mode)
         if stat.S_ISREG(mode):
             return "file", path.read_bytes(), stat.S_IMODE(mode)
     except (FileNotFoundError, NotADirectoryError):
@@ -372,50 +380,97 @@ def _file_state(path: pathlib.Path) -> tuple[str, bytes, int] | None:
 
 
 class CheckoutSnapshot:
-    """The checkout as one unit of a ``--no-commit`` run found it.
+    """The checkout as one unit of a run found it.
 
-    Unlike a push run, such a run starts a unit on top of what the earlier ones left,
-    so HEAD is not what a file has to be compared with, nor put back to. This keeps
-    the content of every file that differs from HEAD; any other file is as HEAD has it.
+    HEAD is not what a file has to be compared with, nor put back to: there may be
+    edits nobody committed, and a ``--no-commit`` run starts a unit on top of what the
+    earlier ones left. This keeps the state of every file that differs from HEAD; any
+    other file is as HEAD has it.
+
+    Without ``commands`` nothing but the pin files gets rewritten, so the untracked
+    files are not read. Without ``undo`` no contents are kept, and :meth:`put_back`
+    cannot be used.
     """
 
     def __init__(
         self,
         repo_dir: str,
-        pin_files: Sequence[str],
+        pin_files: Iterable[str],
         changed_files: Callable[[str], set[str]],
         restore: Callable[[str, Sequence[str]], None],
+        *,
+        commands: bool = True,
+        undo: bool = True,
     ) -> None:
         self._dir = repo_dir
         self._changed_files = changed_files
         self._restore = restore
-        out = subprocess.run(
-            ["git", "-C", repo_dir, "rev-parse", "--git-path", "index"],
-            check=True,
-            stdout=subprocess.PIPE,
-        ).stdout
-        self._index = pathlib.Path(repo_dir, os.fsdecode(out).rstrip("\n"))
-        self._index_content = self._index.read_bytes() if self._index.exists() else None
+        self._undo = undo
+        #: What git lists as changed, as of the last :meth:`touched`.
+        self.changed = self._dirty = changed_files(repo_dir)
+        lines = self._git("rev-parse", "--git-path", "index", "HEAD", check=False).split(b"\n")
+        self._index = pathlib.Path(repo_dir, os.fsdecode(lines[0])) if lines[0] else None
+        self._head = lines[1:2]
+        self._index_content = self._read_index()
+        self._index_mtime = self._index.stat().st_mtime_ns if self._index_content else 0
+        #: The tracked files among them: these held changes nobody had committed.
+        self.edited: set[str] = set()
+        if self._index and self._dirty:
+            listed = self._git("diff", "--name-only", "--no-renames", "-z", "HEAD")
+            self.edited = self._dirty & set(listed.decode("utf-8").split("\0"))
+        pins = set(pin_files)
+        self._unread = set() if commands else self._dirty - self.edited - pins
         # The pin files are named as well: git does not list one it ignores.
-        self.states = {
-            path: _file_state(pathlib.Path(repo_dir, path))
-            for path in {*pin_files, *changed_files(repo_dir)}
-        }
+        self.states = {path: self._state(path) for path in (self._dirty | pins) - self._unread}
 
-    def touched(self) -> set[str]:
+    def _git(self, *args: str, check: bool = True) -> bytes:
+        cmd = ["git", "-C", self._dir, *args]
+        return subprocess.run(cmd, check=check, capture_output=True).stdout
+
+    def _read_index(self) -> bytes | None:
+        return self._index.read_bytes() if self._index and self._index.exists() else None
+
+    def _state(self, path: str) -> tuple[str, bytes, int] | None:
+        return _file_state(pathlib.Path(self._dir, path), digest=not self._undo)
+
+    def touched(self, *, keep_forced: bool = False) -> set[str]:
         """The files whose content is not what it was.
 
         First puts the index back: what one unit's command staged would otherwise go
-        into the next commit, which may be another unit's.
+        into the next commit, which may be another unit's, and may not be meant for
+        any. ``keep_forced`` stages the ignored files again that a command added.
         """
-        if self._index_content is not None and self._index.read_bytes() != self._index_content:
-            self._index.write_bytes(self._index_content)
+        forced: set[str] = set()
+        if self._index_content is not None and self._read_index() != self._index_content:
+            if self._git("rev-parse", "HEAD").split(b"\n")[:1] == self._head:
+                if keep_forced:
+                    forced = self._changed_files(self._dir) - self.states.keys()
+                self._index.write_bytes(self._index_content)
+                # git reads a file again only if the index is not newer than its entry:
+                # otherwise a rewrite of equal size in the same second looks like none.
+                os.utime(self._index, ns=(self._index_mtime, self._index_mtime))
+            else:
+                self._follow_head()
+        self.changed = self._changed_files(self._dir)
+        forced = {p for p in forced - self.changed if os.path.lexists(os.path.join(self._dir, p))}
+        if forced:
+            self._git("--literal-pathspecs", "add", "-f", "--", *sorted(forced))
+            self.changed |= forced
         return {
             path
-            for path in self._changed_files(self._dir) | self.states.keys()
-            if path not in self.states
-            or _file_state(pathlib.Path(self._dir, path)) != self.states[path]
+            for path in (self.changed | self.states.keys()) - self._unread
+            if path not in self.states or self._state(path) != self.states[path]
         }
+
+    def _follow_head(self) -> None:
+        """Another commit is checked out: the index and the clean pin files are its own."""
+        clean = self.states.keys() - self._dirty
+        if clean:
+            listed = self._git(
+                "ls-tree", "-r", "-z", "--name-only", os.fsdecode(self._head[0]), "--", *clean
+            )
+            for path in clean & set(listed.decode("utf-8").split("\0")):
+                del self.states[path]
 
     def put_back(self) -> set[str]:
         """Undo every change since; returns the files for which that failed."""
@@ -440,13 +495,52 @@ class CheckoutSnapshot:
                 return
             kind, content, mode = state
             full.parent.mkdir(parents=True, exist_ok=True)
-            if kind == "link" or full.is_symlink():
+            if kind == "link" or full.is_symlink() or not os.access(full, os.W_OK):
                 full.unlink(missing_ok=True)
             if kind == "link":
                 full.symlink_to(os.fsdecode(content))
             elif kind == "file":
                 full.write_bytes(content)
                 full.chmod(mode)
+
+
+def _git_names(repo_dir: str, *what: str) -> set[str]:
+    """The files ``git diff <what>`` lists; none when git cannot tell."""
+    cmd = ["git", "-C", repo_dir, "diff", "--name-only", "--no-renames", "-z", *what, "--"]
+    out = subprocess.run(cmd, check=False, capture_output=True).stdout
+    return set(out.decode("utf-8", "replace").split("\0")) - {""}
+
+
+def _edits_line(unit: str, paths: Iterable[str]) -> str:
+    return (
+        f"[{unit}] had uncommitted changes before the run, which are part of "
+        f"the commit: {', '.join(sorted(paths))}"
+    )
+
+
+class StagedEdits:
+    """What is staged beside a unit's ``files``: ``git commit`` takes that along.
+
+    Taken right before the commit, as only the first one after the staging gets it.
+    """
+
+    def __init__(self, repo_dir: str, files: Iterable[str]) -> None:
+        self._dir = repo_dir
+        self._paths = _git_names(repo_dir, "--cached", "HEAD") - {
+            pathlib.PurePath(os.path.normpath(file)).as_posix() for file in files
+        }
+        self._head = ""
+        if self._paths:
+            cmd = ["git", "-C", repo_dir, "rev-parse", "HEAD"]
+            self._head = subprocess.run(
+                cmd, check=False, capture_output=True, text=True
+            ).stdout.strip()
+
+    def committed_to(self, branch: str) -> list[str]:
+        """Those that ``branch`` holds now; none when the commit failed."""
+        if not self._paths:
+            return []
+        return sorted(self._paths & _git_names(self._dir, self._head, f"refs/heads/{branch}"))
 
 
 def _tail(text: str) -> str:
@@ -593,7 +687,7 @@ class ReleaseWatchEngine:
 
         if follows:
             candidate = self._follow(target, follows, forced, r)
-        elif self.only and self.pins and not r.forced:
+        elif self.only and self.pins and r.name not in self.pins:
             r.to = r.from_
             r.notes.append("held: not named by --pin (--only)")
             return
@@ -636,15 +730,21 @@ class ReleaseWatchEngine:
                 raise ResolveError(f"{repo} has no release or tag {forced}")
         else:
             rel = self.upstream.latest_release(repo)
-            if rel is None:
+            if rel is None or is_prerelease(r.from_):
                 tag = pick_latest_tag(self.upstream.list_tags(repo), r.from_)
-                if tag is None:
-                    r.to = r.from_
-                    r.notes.append(
-                        none_found(f"no upstream release or semver tag on {repo}", r.from_)
+                if tag is not None and (
+                    rel is None
+                    or (parse_version(rel.tag_name) is not None and is_newer(tag, rel.tag_name))
+                ):
+                    rel = (
+                        self.upstream.release_by_tag(repo, tag) or Release(tag)
+                        if rel is not None or is_prerelease(tag)
+                        else Release(tag)
                     )
-                    return None
-                rel = Release(tag)
+            if rel is None:
+                r.to = r.from_
+                r.notes.append(none_found(f"no upstream release or semver tag on {repo}", r.from_))
+                return None
         r.tag, r.url, r.date = rel.tag_name, rel.url, rel.date
         return normalize_version(rel.tag_name)
 
@@ -828,34 +928,73 @@ class ReleaseWatchEngine:
             self._apply_apart(unit, res, moving)
             return res
 
-        baseline: set[str] | None = None
-        copies: dict[str, bytes] = {}
+        pins = {self._git_path(file) for file in rewritten}
+        snapshot: CheckoutSnapshot | None = None
         try:
-            copies = uncommitted_copies(self.repo_dir, rewritten)
-            baseline = self.changed_files(self.repo_dir)
-            self._write(unit, self._rewritten(moving))
+            texts = self._rewritten(moving)
+            snapshot = CheckoutSnapshot(
+                self.repo_dir,
+                pins,
+                self.changed_files,
+                self.restore,
+                commands=bool(unit.run),
+                undo=self.mode == MODE_PUSH,
+            )
+            self._write(unit, texts)
             self._run_commands(unit, res)
-            extra = sorted(self.changed_files(self.repo_dir) - baseline - set(rewritten))
+            touched = snapshot.touched(keep_forced=True) - pins
+            touched -= self._left_out(unit, snapshot, touched)
+            res.files = rewritten + sorted(touched & snapshot.changed)
+            self._note_edits(unit, res, snapshot)
         except (ResolveError, ValueError, *IO_ERRORS) as exc:
             res.status, res.error = "error", str(exc)
-            self.log(f"[{unit.name}] error: {res.error}")
-            if self.mode == MODE_PUSH and baseline is not None:
+            if self.mode == MODE_PUSH and snapshot is not None:
                 # Leave nothing behind for the next unit's branch to pick up.
-                touched = set(rewritten) | (self.changed_files(self.repo_dir) - baseline)
-                self.restore(self.repo_dir, sorted(touched))
-                put_back(self.repo_dir, copies)
+                self._put_back(res, snapshot, pins)
+            self.log(f"[{unit.name}] error: {res.error}")
             return res
-        res.files = rewritten + extra
 
         if self.mode == MODE_NO_COMMIT:
             self.log(f"[{unit.name}] applied, not committed (--no-commit)")
             return res
         self._publish(res)
         if res.status == "error":
-            # A commit that failed leaves the changes staged in the checkout.
-            self.restore(self.repo_dir, sorted(res.files))
-            put_back(self.repo_dir, copies)
+            self._put_back(res, snapshot, pins)
         return res
+
+    def _left_out(self, unit: Unit, snapshot: CheckoutSnapshot, touched: set[str]) -> set[str]:
+        """Those of ``touched`` that were there before the run and that git does not track."""
+        # What an earlier unit of this run made is untracked too, but not left out.
+        left_out = (touched & snapshot.states.keys()) - snapshot.edited - self._changed_by.keys()
+        if left_out:
+            self.log(
+                f"[{unit.name}] not for the commit, untracked before the run: "
+                + ", ".join(sorted(left_out))
+            )
+        return left_out
+
+    def _note_edits(self, unit: Unit, res: UnitResult, snapshot: CheckoutSnapshot) -> None:
+        """Say which of the unit's files bring along changes that are not the run's."""
+        files = {self._git_path(file) for file in res.files}
+        edited = files & snapshot.edited
+        if edited:
+            # A command may have taken the edits back: then the commit has none.
+            edited &= _git_names(self.repo_dir, "HEAD")
+        if edited:
+            self.log(_edits_line(unit.name, edited))
+            res.body = name_edits(res.body, sorted(edited))
+
+    @staticmethod
+    def _put_back(res: UnitResult, snapshot: CheckoutSnapshot, pins: Iterable[str]) -> set[str]:
+        """Undo the unit; what that failed for is returned, and added to the error."""
+        try:
+            left = snapshot.put_back()
+        except IO_ERRORS as exc:
+            left = set(pins)
+            res.error = f"{res.error}\nputting the files back failed: {exc}"
+        if left:
+            res.error = f"{res.error}\nnot put back: {', '.join(sorted(left))}"
+        return left
 
     def _apply_apart(self, unit: Unit, res: UnitResult, moving: list[TargetResult]) -> None:
         """Rewrite and run ``unit`` in a checkout it shares with the run's other units.
@@ -871,25 +1010,23 @@ class ReleaseWatchEngine:
             texts = self._rewritten(moving)
             self._refuse_shared_pins(moving, texts)
             snapshot = CheckoutSnapshot(
-                self.repo_dir, list(pin_files.values()), self.changed_files, self.restore
+                self.repo_dir,
+                pin_files.values(),
+                self.changed_files,
+                self.restore,
+                commands=bool(unit.run),
             )
             self._write(unit, texts)
             self._run_commands(unit, res)
             touched = snapshot.touched()
+            touched -= self._left_out(unit, snapshot, touched - set(pin_files.values()))
             shared = sorted(touched & self._changed_by.keys())
             if shared:
                 raise self._shared_file_error(shared[0])
         except (ResolveError, ValueError, *IO_ERRORS) as exc:
             res.status, res.error = "error", str(exc)
             if snapshot is not None:
-                try:
-                    left = snapshot.put_back()
-                except IO_ERRORS as undo_exc:
-                    left = set(pin_files.values())
-                    res.error += f"\nputting the files back failed: {undo_exc}"
-                if left:
-                    res.error += f"\nnot put back: {', '.join(sorted(left))}"
-                for path in left:
+                for path in self._put_back(res, snapshot, pin_files.values()):
                     self._changed_by.setdefault(path, label)
             self.log(f"[{unit.name}] error: {res.error}")
             return
@@ -897,7 +1034,8 @@ class ReleaseWatchEngine:
         self._bumped_by.update({t.name: label for t in moving})
         # Only what this unit changed: a later one may change the other pin files.
         res.files = [file for file, path in pin_files.items() if path in touched]
-        res.files += sorted(touched - snapshot.states.keys())
+        res.files += sorted((touched & snapshot.changed) - set(pin_files.values()))
+        self._note_edits(unit, res, snapshot)
         self.log(f"[{unit.name}] applied, not committed (--no-commit)")
 
     def _refuse_shared_pins(self, moving: list[TargetResult], texts: dict[str, str]) -> None:
@@ -990,9 +1128,23 @@ class ReleaseWatchEngine:
     def _publish(self, res: UnitResult) -> None:
         unit = res.unit
         try:
-            committed = self.commit_fn(
-                self.repo_dir, unit.branch, list(res.files), res.title, base=self.base, push=True
-            )
+            staged = StagedEdits(self.repo_dir, res.files)
+            try:
+                committed = self.commit_fn(
+                    self.repo_dir,
+                    unit.branch,
+                    list(res.files),
+                    res.title,
+                    base=self.base,
+                    push=True,
+                )
+            finally:
+                # Also after an error: the commit may have been made, and pushed.
+                edits = staged.committed_to(unit.branch)
+                if edits:
+                    self.log(_edits_line(unit.name, edits))
+                    res.files = [*res.files, *edits]
+                    res.body = name_edits(res.body, edits)
             if committed is False:
                 # The commit already holds these versions; no branch was pushed.
                 res.status, res.title, res.body, res.files = "unchanged", "", "", []
@@ -1044,6 +1196,19 @@ def _md_cell(text: str) -> str:
     return text.replace("|", "\\|").replace("\n", " ")
 
 
+EDITS_NOTE = "\nHad uncommitted changes before the run, which are part of the commit:\n\n"
+BODY_FOOTER = "\n_Opened automatically by `deputy release-watch`._\n"
+
+
+def name_edits(body: str, paths: Iterable[str]) -> str:
+    """``body`` with ``paths`` in its list of files that had uncommitted changes."""
+    items = "".join(f"- `{_md_cell(path)}`\n" for path in paths)
+    if EDITS_NOTE in body:
+        return body.replace(EDITS_NOTE, EDITS_NOTE + items, 1)
+    text, footer, rest = body.rpartition(BODY_FOOTER)
+    return f"{text if footer else rest}{EDITS_NOTE}{items}{footer}{rest if footer else ''}"
+
+
 def render_unit_body(unit: Unit, targets: list[TargetResult]) -> str:
     """The bump PR's body: a table of every target in the unit, then notes."""
     lines = [unit.marker, ""]
@@ -1067,8 +1232,7 @@ def render_unit_body(unit: Unit, targets: list[TargetResult]) -> str:
         lines += [f"- `{cmd}`" for cmd in unit.run]
     if unit.pr_body:
         lines += ["", unit.pr_body.strip()]
-    lines += ["", "_Opened automatically by `deputy release-watch`._", ""]
-    return "\n".join(lines)
+    return "\n".join(lines) + "\n" + BODY_FOOTER
 
 
 def render_summary(report: dict[str, Any]) -> str:
@@ -1163,9 +1327,17 @@ def publish_report(
             log(f"[{u['name']}] {u['status']}: nothing to publish")
             continue
         try:
-            committed = commit_fn(
-                repo_dir, u["branch"], list(u["files"]), u["title"], base=u["base"], push=True
-            )
+            staged = StagedEdits(repo_dir, u["files"])
+            try:
+                committed = commit_fn(
+                    repo_dir, u["branch"], list(u["files"]), u["title"], base=u["base"], push=True
+                )
+            finally:
+                edits = staged.committed_to(u["branch"])
+                if edits:
+                    log(_edits_line(u["name"], edits))
+                    u["files"] = [*u["files"], *edits]
+                    u["body"] = name_edits(u["body"], edits)
             if committed is False:
                 raise ValueError(
                     f"the report calls {u['name']!r} changed, but its files hold no change "

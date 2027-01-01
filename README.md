@@ -516,7 +516,10 @@ deputy release-watch --all                            # every group + every ungr
   the checkout after the rewrite. A non-zero exit aborts the unit, not the ones
   after it: nothing is committed or pushed, deputy's rewrites and the commands'
   changes are put back, and the command's output is in the report. Files the
-  commands change (a lock file) are committed with the rewrite. Each command sees
+  commands change (a lock file) are committed with the rewrite. One that git did not
+  track before the run stays out of the commit, and the log names it; one with
+  uncommitted edits goes in with them, and the log and the PR body name it. Edits
+  staged before the run go into the first commit made, and are named there too. Each command sees
   `DEPUTY_VERSION_<TARGET>` (the version the unit leaves each target at; name
   upper-cased, non-alphanumerics as `_`) and `DEPUTY_TMPDIR` (a scratch directory
   outside the checkout).
