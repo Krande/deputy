@@ -38,7 +38,7 @@ from __future__ import annotations
 
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -77,9 +77,12 @@ class JsonVersionUpdate:
     old_version: str
     new_version: str
     fields: tuple[str, ...]  # human-readable labels of the fields written
+    _changed: bool | None = field(default=None, repr=False, compare=False)
 
     @property
     def changed(self) -> bool:
+        if self._changed is not None:
+            return self._changed
         return self.old_version != self.new_version
 
 
@@ -151,14 +154,19 @@ def set_version(text: str, new_version: str, *, source: str = "<json>") -> JsonV
     old = _own_version(doc, source)
     fields: list[str] = []
     for label, holder in _version_holders(doc):
+        prev = holder[VERSION_KEY]
+        if old == new_version and isinstance(prev, str) and prev != new_version:
+            old = prev
         holder[VERSION_KEY] = new_version
         fields.append(label)
 
+    updated = render(doc, fmt)
     return JsonVersionUpdate(
-        text=render(doc, fmt),
+        text=updated,
         old_version=old,
         new_version=new_version,
         fields=tuple(fields),
+        _changed=updated != text,
     )
 
 

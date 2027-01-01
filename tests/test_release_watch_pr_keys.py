@@ -131,3 +131,26 @@ def test_a_plain_target_with_a_key_keeps_its_branch_title_and_change(watch, clie
 def test_an_image_target_with_the_keys_is_still_refused_with_json(watch, client):
     assert watch(IMAGE, "label_on_update = false\n", "--json") == 1
     assert client.pulls == []
+
+
+def test_a_plain_target_takes_branch_and_title_overrides(tmp_path, watch, client):
+    config = tmp_path / "deputy.toml"
+    config.write_text(PLAIN, encoding="utf-8")
+    rc = cli.main(
+        [
+            "release-watch",
+            "--config",
+            str(config),
+            "--target",
+            "lib",
+            "--branch",
+            "bump/custom",
+            "--title",
+            "fix: {name} {version}",
+        ]
+    )
+    assert rc == 0
+    (pr,) = client.pulls
+    assert (pr.head, pr.title) == ("bump/custom", "fix: lib 1.1.0")
+    assert git(watch.repo, "log", "-1", "--format=%B", "bump/custom") == "fix: lib 1.1.0"
+    assert git(watch.repo, "show", "bump/custom:pins.txt") == "lib==1.1.0"

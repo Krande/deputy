@@ -374,3 +374,45 @@ def test_the_fake_refuses_a_pr_from_a_branch_the_origin_lacks(co):
     with pytest.raises(GitHubError) as err:
         co.client.create_pull_request(head="bump/none", base="main", title="t", body="")
     assert err.value.status == 422
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        ["--dry-run"],
+        ["--dry-run", "--summary"],
+        ["--no-commit"],
+        ["--branch", "bump/other"],
+        ["--title", "fix: other"],
+    ],
+)
+def test_publish_rejects_incompatible_flags_without_side_effects(co, monkeypatch, extra):
+    rc, units = co.plan({"file": "a.txt"})
+    assert rc == 0 and _statuses(units) == ["changed"]
+    path = co.tmp / "plan.json"
+    path.write_text(json.dumps(co.report), encoding="utf-8")
+    summary = co.tmp / "summary.md"
+    argv = [*extra, str(summary)] if extra[-1] == "--summary" else extra
+
+    work_refs_before = _git(co.work, "for-each-ref", "--format=%(refname) %(objectname)")
+    forge_calls = []
+
+    class ForbiddenForge:
+        def __getattr__(self, name):
+            def _record(*args, **kwargs):
+                forge_calls.append(name)
+                return getattr(co.client, name)(*args, **kwargs)
+
+            return _record
+
+    monkeypatch.setattr(cli, "RestGitHubClient", lambda *a, **kw: ForbiddenForge())
+
+    with pytest.raises(SystemExit) as stopped:
+        co._cli("--publish", str(path), *argv)
+    assert stopped.value.code == 2
+    assert not summary.exists()
+    assert co.read("a.txt") == "lib-a==1.1.0\n"
+    assert _git(co.work, "for-each-ref", "--format=%(refname) %(objectname)") == work_refs_before
+    assert co.pushed() == {}
+    assert co.prs() == []
+    assert forge_calls == []
