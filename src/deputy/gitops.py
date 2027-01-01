@@ -34,6 +34,7 @@ def _set_at(node: object, path: list[str | int], value: str) -> None:
     try:
         for key in path[:-1]:
             cur = cur[key]  # type: ignore[index]
+        _ = cur[path[-1]]  # type: ignore[index]
         cur[path[-1]] = value  # type: ignore[index]
     except (KeyError, IndexError, TypeError) as exc:
         dotted = ".".join(map(str, path))

@@ -244,6 +244,20 @@ def cmd_release_watch(args: argparse.Namespace) -> int:
         _fail("use either --dry-run or --no-commit, not both")
     if args.only and not args.pin:
         _fail("--only needs at least one --pin")
+    if args.publish and (
+        args.all
+        or args.target
+        or args.group
+        or args.pin
+        or args.dry_run
+        or args.no_commit
+        or args.branch
+        or args.title
+    ):
+        _fail(
+            "--publish takes the report alone, without a target selection, --pin, "
+            "--dry-run, --no-commit, --branch or --title"
+        )
 
     cfg = load_config(args.config)
     log = (lambda msg: print(msg, file=sys.stderr)) if args.json else print
@@ -252,8 +266,6 @@ def cmd_release_watch(args: argparse.Namespace) -> int:
     client = _consumer_client(os.environ.get("GH_TOKEN", ""), consumer_repo)
 
     if args.publish:
-        if args.all or args.target or args.group or args.pin:
-            _fail("--publish takes the report alone, without a target selection or --pin")
         report = json.loads(pathlib.Path(args.publish).read_text(encoding="utf-8"))
         try:
             rc, out = publish_report(report, client, repo_dir=args.repo_dir or ".", log=log)
@@ -284,7 +296,9 @@ def cmd_release_watch(args: argparse.Namespace) -> int:
     except ValueError as exc:
         _fail(str(exc))
 
-    engine_flags = args.json or args.pin or args.no_commit or args.summary
+    engine_flags = (
+        args.json or args.pin or args.no_commit or args.summary or args.branch or args.title
+    )
     if engine_flags:
         legacy, engine_singles = [], singles
     else:
