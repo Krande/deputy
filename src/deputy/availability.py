@@ -22,7 +22,9 @@ GitHub releases.
 
 from __future__ import annotations
 
+import contextlib
 import datetime as _dt
+import http.client
 import json
 import re
 import urllib.error
@@ -104,12 +106,25 @@ def parse_bearer_challenge(header: str) -> dict[str, str]:
 
 
 def _iso_from_ms(ms: object) -> str | None:
-    if not isinstance(ms, int | float) or ms <= 0:
+    if isinstance(ms, bool) or not isinstance(ms, int | float) or not (ms > 0):
         return None
     # repodata timestamps are milliseconds; very old records used seconds.
     seconds = ms / 1000 if ms > 1e11 else ms
-    stamp = _dt.datetime.fromtimestamp(seconds, tz=_dt.UTC)
+    try:
+        stamp = _dt.datetime.fromtimestamp(seconds, tz=_dt.UTC)
+    except (OverflowError, OSError, ValueError):
+        return None
     return stamp.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _json_object(raw: bytes, source: str) -> dict:
+    try:
+        data = json.loads(raw)
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise AvailabilityError(f"{source}: invalid JSON ({exc})") from exc
+    if not isinstance(data, dict):
+        raise AvailabilityError(f"{source}: expected a JSON object, got {type(data).__name__}")
+    return data
 
 
 class HttpAvailability:
@@ -122,19 +137,27 @@ class HttpAvailability:
     def _get(
         self, url: str, *, token: str = "", accept: str = "", method: str = "GET"
     ) -> tuple[int, bytes, dict[str, str]]:
-        req = urllib.request.Request(url, method=method)
-        req.add_header("User-Agent", USER_AGENT)
-        if accept:
-            req.add_header("Accept", accept)
-        if token:
-            req.add_header("Authorization", f"Bearer {token}")
+        if urllib.parse.urlsplit(url).scheme not in ("http", "https"):
+            raise AvailabilityError(f"{method} {url}: unsupported URL scheme")
         try:
+            req = urllib.request.Request(url, method=method)
+            req.add_header("User-Agent", USER_AGENT)
+            if accept:
+                req.add_header("Accept", accept)
+            if token:
+                req.add_header("Authorization", f"Bearer {token}")
             with open_url(req, timeout=self._timeout) as resp:
                 return resp.status, resp.read(), dict(resp.headers)
         except urllib.error.HTTPError as exc:
-            return exc.code, b"", dict(exc.headers or {})
-        except urllib.error.URLError as exc:
-            raise AvailabilityError(f"{method} {url}: {exc.reason}") from exc
+            code, headers = exc.code, dict(exc.headers or {})
+            with contextlib.suppress(Exception):
+                exc.close()
+            return code, b"", headers
+        except (OSError, http.client.HTTPException, ValueError) as exc:
+            reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+            raise AvailabilityError(
+                f"{method} {url}: {str(reason) or type(reason).__name__}"
+            ) from exc
 
     # ── conda ────────────────────────────────────────────────────────────────
     def conda_versions(
@@ -163,7 +186,18 @@ class HttpAvailability:
             elif status != 200:
                 raise AvailabilityError(f"GET {url}: HTTP {status}")
             else:
-                self._repodata[key] = json.loads(raw)
+                rd = _json_object(raw, f"GET {url}")
+                for field in ("packages", "packages.conda"):
+                    section = rd.get(field)
+                    if section is not None and not isinstance(section, dict):
+                        raise AvailabilityError(f"GET {url}: invalid {field} table")
+                    for record in (section or {}).values():
+                        if not isinstance(record, dict) or (
+                            "version" in record
+                            and (not isinstance(record["version"], str) or not record["version"])
+                        ):
+                            raise AvailabilityError(f"GET {url}: invalid package record")
+                self._repodata[key] = rd
         rd = self._repodata[key]
         return [
             *(rd.get("packages") or {}).values(),
@@ -179,15 +213,36 @@ class HttpAvailability:
             return {}
         if status != 200:
             raise AvailabilityError(f"GET {url}: HTTP {status}")
+        files = _json_object(raw, f"GET {url}").get("files")
+        if files is None:
+            files = []
+        elif not isinstance(files, list):
+            raise AvailabilityError(f"GET {url}: invalid files list")
         out: dict[str, str | None] = {}
-        for f in json.loads(raw).get("files") or []:
-            if "main" not in (f.get("labels") or ["main"]):
+        for f in files:
+            if not isinstance(f, dict):
+                raise AvailabilityError(f"GET {url}: invalid file entry")
+            labels = f.get("labels")
+            if labels is None:
+                labels = ["main"]
+            elif not isinstance(labels, list):
+                raise AvailabilityError(f"GET {url}: invalid labels list")
+            if "main" not in labels:
                 continue  # a release candidate label is not the channel
-            if (f.get("attrs") or {}).get("subdir") not in subdirs:
+            attrs = f.get("attrs")
+            if attrs is not None and not isinstance(attrs, dict):
+                raise AvailabilityError(f"GET {url}: invalid file attrs")
+            if (attrs or {}).get("subdir") not in subdirs:
                 continue
-            date = f.get("upload_time") or None
-            prev = out.get(f["version"])
-            out[f["version"]] = max(filter(None, (prev, date)), default=None)
+            version = f.get("version")
+            if not isinstance(version, str) or not version:
+                raise AvailabilityError(f"GET {url}: invalid file version")
+            upload_time = f.get("upload_time")
+            if upload_time is not None and not isinstance(upload_time, str):
+                raise AvailabilityError(f"GET {url}: invalid upload_time")
+            date = upload_time or None
+            prev = out.get(version)
+            out[version] = max(filter(None, (prev, date)), default=None)
         return out
 
     # ── OCI image ────────────────────────────────────────────────────────────
@@ -197,17 +252,28 @@ class HttpAvailability:
         status, _, headers = self._manifest(url, token)
         if status == 401 and not token:
             # Anonymous pull: the registry names a token service in its challenge.
-            challenge = parse_bearer_challenge(
-                headers.get("WWW-Authenticate") or headers.get("www-authenticate") or ""
+            challenge = next(
+                (
+                    c
+                    for k, v in headers.items()
+                    if k.lower() == "www-authenticate" and (c := parse_bearer_challenge(v))
+                ),
+                {},
             )
             realm = challenge.pop("realm", None)
             if realm:
                 challenge.setdefault("scope", f"repository:{repo}:pull")
-                t_status, raw, _ = self._get(f"{realm}?{urllib.parse.urlencode(challenge)}")
-                if t_status == 200:
-                    body = json.loads(raw)
-                    anon = body.get("token") or body.get("access_token") or ""
-                    status, _, _ = self._manifest(url, anon)
+                token_url = f"{realm}?{urllib.parse.urlencode(challenge)}"
+                t_status, raw, _ = self._get(token_url)
+                if t_status == 403:
+                    return False
+                if t_status != 200:
+                    raise AvailabilityError(f"GET {token_url}: HTTP {t_status}")
+                body = _json_object(raw, f"GET {token_url}")
+                anon = body.get("token") or body.get("access_token")
+                if not isinstance(anon, str) or not anon:
+                    raise AvailabilityError(f"GET {token_url}: missing token")
+                status, _, _ = self._manifest(url, anon)
         if status == 200:
             return True
         if status in (401, 403, 404):
