@@ -8,6 +8,7 @@ import pytest
 from deputy.actions_io import parse_pull_request
 from deputy.config import render_release_config
 from deputy.flows import pr_review, tag_on_merge
+from deputy.github import RestGitHubClient
 from deputy.labels import decide_bump
 from deputy.packages import (
     add_changelog_entry,
@@ -19,6 +20,7 @@ from deputy.packages import (
 )
 from deputy.version import package_version_lines, run_package_release
 from fakes import FakeGitHubClient, OutputRecorder, pr_event
+from release_repo import commit, git, make_release_repo, pyproject
 
 CFG = {
     "release": {
@@ -173,7 +175,13 @@ def test_changelog_entry_goes_above_older_entries(tmp_path):
 def _release(tmp_path, monkeypatch, planned="1.3.0", rc=0):
     monkeypatch.chdir(tmp_path)
     app = release_packages(CFG)[0]
-    calls = {"staged": [], "cmd": None, "releases": []}
+    client = FakeGitHubClient()
+    calls = {
+        "staged": [],
+        "cmd": None,
+        "releases": client.created_releases,
+        "options": client.release_options,
+    }
 
     def runner(cmd):
         calls["cmd"] = cmd
@@ -185,7 +193,7 @@ def _release(tmp_path, monkeypatch, planned="1.3.0", rc=0):
         title="feat(app): add x",
         number=12,
         url="https://github.com/o/r/pull/12",
-        create_release_fn=lambda tag, name, body: calls["releases"].append((tag, name, body)),
+        create_release_fn=client.create_release,
         write_config_fn=lambda overrides: "cfg.toml",
         planned_fn=lambda config, flag: planned,
         stage_fn=lambda paths: calls["staged"].extend(paths),
@@ -213,6 +221,69 @@ def test_run_package_release_tags_the_package_and_records_the_pr(tmp_path, monke
     assert "* feat(app): add x ([#12](https://github.com/o/r/pull/12))" in text
     assert calls["releases"] == [
         ("app-v1.3.0", "app-v1.3.0", "* feat(app): add x ([#12](https://github.com/o/r/pull/12))")
+    ]
+    assert calls["options"] == [{"prerelease": False, "latest": True}]
+
+
+@pytest.mark.parametrize(
+    ("version", "expected"),
+    [
+        ("1.3.0", False),
+        ("1.3.0-rc.1", True),
+        ("0.1.0-alpha.0", True),
+        ("1.3.0+build.1", False),
+        ("1.3.0+2026-12-31", False),
+        ("1.3.0-rc.1+2026-12-31", True),
+    ],
+)
+def test_run_package_release_marks_prereleases_only(tmp_path, monkeypatch, version, expected):
+    rc, calls, _ = _release(tmp_path, monkeypatch, planned=version)
+    assert rc == 0
+    assert calls["releases"][0][0] == f"app-v{version}"
+    assert calls["options"] == [{"prerelease": expected, "latest": True}]
+
+
+def test_run_package_release_publishes_prerelease_payload_with_semantic_release(
+    tmp_path, monkeypatch
+):
+    repo = make_release_repo(
+        tmp_path,
+        monkeypatch,
+        {"app/pyproject.toml": pyproject("app", "1.0.0")},
+        ("app-v1.0.0",),
+    )
+    commit(repo, "feat(app): add x (#12)", {"app/x.py": "x = 1\n"})
+    app = release_packages(CFG)[0]
+    client = RestGitHubClient("tok", "owner/repo")
+    sent = []
+    monkeypatch.setattr(
+        client,
+        "_request",
+        lambda method, path, body=None, repo=None: sent.append((method, path, body)),
+    )
+
+    rc = run_package_release(
+        app,
+        "--as-prerelease",
+        title="feat(app): add x",
+        number=12,
+        url="https://github.com/o/r/pull/12",
+        create_release_fn=client.create_release,
+    )
+
+    assert rc == 0
+    assert "app-v1.1.0-rc.1" in git(repo, "tag").split()
+    assert sent == [
+        (
+            "POST",
+            "/releases",
+            {
+                "tag_name": "app-v1.1.0-rc.1",
+                "name": "app-v1.1.0-rc.1",
+                "body": "* feat(app): add x ([#12](https://github.com/o/r/pull/12))",
+                "prerelease": True,
+            },
+        )
     ]
 
 

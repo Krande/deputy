@@ -20,12 +20,14 @@ import subprocess
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Protocol
 
 from .config import write_release_config
 from .gitutils import stage_paths
 from .jsonversion import JsonVersionUpdate, bump_file
 from .labels import BumpDecision
 from .packages import Package, add_changelog_entry, changelog_entry, package_flag
+from .release_watch import is_prerelease
 
 Runner = Callable[[Sequence[str]], subprocess.CompletedProcess]
 
@@ -274,7 +276,9 @@ def run_release(
 
 # ── several packages in one repo ([[release.packages]], see deputy.packages) ──
 
-ReleaseFn = Callable[[str, str, str], None]  # (tag, name, body) -> create a GitHub Release
+
+class ReleaseFn(Protocol):
+    def __call__(self, tag: str, name: str, body: str, *, prerelease: bool = False) -> None: ...
 
 
 def package_version_lines(
@@ -365,5 +369,10 @@ def run_package_release(
     )
     rc = getattr(res, "returncode", 0)
     if rc == 0:
-        create_release_fn(tag, tag, entry.split("\n", 2)[2].strip())
+        create_release_fn(
+            tag,
+            tag,
+            entry.split("\n", 2)[2].strip(),
+            prerelease=is_prerelease(version),
+        )
     return rc
