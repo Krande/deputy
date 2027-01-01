@@ -116,6 +116,21 @@ def test_branch_and_title_override(calls, cfg_file):
     assert unit.branch == "other" and unit.pr_title == "fix: {summary}"
 
 
+@pytest.mark.parametrize(
+    ("flag", "value", "attr"),
+    [
+        ("--branch", "other", "branch"),
+        ("--title", "fix: {summary}", "pr_title"),
+    ],
+)
+def test_branch_and_title_override_plain_target(calls, cfg_file, flag, value, attr):
+    assert cli.main(["release-watch", "--config", cfg_file, "--target", "plain", flag, value]) == 0
+    assert calls["legacy"] == []
+    (unit,) = calls["units"][0]
+    assert unit.kind == "target" and unit.name == "plain"
+    assert getattr(unit, attr) == value
+
+
 def test_summary_is_appended(calls, cfg_file, tmp_path):
     out = tmp_path / "summary.md"
     out.write_text("before\n", encoding="utf-8")
@@ -134,7 +149,13 @@ def test_summary_is_appended(calls, cfg_file, tmp_path):
         ["--group", "stack", "--dry-run", "--no-commit"],
         ["--all", "--group", "stack"],
         ["--all", "--branch", "x"],  # --branch needs a single unit
+        ["--target", "plain", "--target", "gated", "--branch", "x"],
+        ["--target", "plain", "--target", "app", "--title", "x"],
         ["--publish", "r.json", "--group", "stack"],
+        ["--publish", "r.json", "--dry-run"],
+        ["--publish", "r.json", "--no-commit"],
+        ["--publish", "r.json", "--branch", "x"],
+        ["--publish", "r.json", "--title", "x"],
     ],
 )
 def test_usage_errors(calls, cfg_file, argv):
