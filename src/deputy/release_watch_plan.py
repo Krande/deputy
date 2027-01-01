@@ -64,6 +64,7 @@ from .release_watch import (
     spec_satisfied,
     target_locations,
 )
+from .textfile import read_text, write_text
 
 #: Identifies the JSON document. Bumped only on an incompatible change; fields
 #: may be added within a version.
@@ -619,8 +620,8 @@ class ReleaseWatchEngine:
                 raise KeyError(f"--pin names {aliases[given]!r} twice")
             self.pins[aliases[given]] = version
         self.only = only
-        self.reader = reader or (lambda p: pathlib.Path(p).read_text(encoding="utf-8"))
-        self.writer = writer or (lambda p, text: pathlib.Path(p).write_text(text, encoding="utf-8"))
+        self.reader = reader or read_text
+        self.writer = writer or write_text
         self.run_cmd = run_cmd or _default_run_cmd
         self.changed_files = changed_files or git_changed_files
         self.restore = restore or git_restore

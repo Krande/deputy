@@ -92,6 +92,7 @@ from .tags import (
     release_tags_containing,
     tag_version,
 )
+from .textfile import read_text, write_text
 from .version import (
     UNKNOWN_VERSION_LINE,
     package_version_lines,
@@ -709,8 +710,8 @@ def gitops_update(
     would find nothing left to commit and report success without having pushed.
     ``CheckoutNotRestoredError`` says that putting them back failed as well.
     """
-    reader = reader or (lambda p: pathlib.Path(p).read_text(encoding="utf-8"))
-    writer = writer or (lambda p, text: pathlib.Path(p).write_text(text, encoding="utf-8"))
+    reader = reader or read_text
+    writer = writer or write_text
     commit_fn = commit_fn or commit_and_push
 
     full = str(pathlib.PurePosixPath(repo_dir) / file)
@@ -834,8 +835,8 @@ def release_watch(
     When it returns ``False`` there was nothing to commit, so no branch was pushed:
     the target needs no PR and counts as up to date.
     """
-    reader = reader or (lambda p: pathlib.Path(p).read_text(encoding="utf-8"))
-    writer = writer or (lambda p, text: pathlib.Path(p).write_text(text, encoding="utf-8"))
+    reader = reader or read_text
+    writer = writer or write_text
     commit_fn = commit_fn or commit_to_branch
     upstream_client = upstream_client or client
 

@@ -51,6 +51,7 @@ from pathlib import Path
 
 from .config import DEPUTY_RELEASE_KEYS, RELEASE_DEFAULTS, ConfigError, deep_merge
 from .tags import list_tags, tag_version
+from .textfile import read_text, write_text
 
 # Keys of a [[release.packages]] entry that are deputy's own, not semantic-release's.
 PACKAGE_ONLY_KEYS = ("name", "path", "changelog_file")
@@ -248,7 +249,7 @@ def add_changelog_entry(path: Path, entry: str) -> None:
     A tag that has an entry gets no second one: when only the tag's push failed, the
     commit with the entry is already on the branch.
     """
-    text = path.read_text(encoding="utf-8") if path.is_file() else "# CHANGELOG\n"
+    text = read_text(path) if path.is_file() else "# CHANGELOG\n"
     lines = text.splitlines(keepends=True)
     heading = entry.split()[:2]  # "##" and the tag, without the date
     if any(line.split()[:2] == heading for line in lines):
@@ -263,4 +264,4 @@ def add_changelog_entry(path: Path, entry: str) -> None:
         head = head.rstrip("\n") + "\n\n"
     rest = "".join(lines[at:])
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(head + entry + ("\n" + rest if rest else ""), encoding="utf-8")
+    write_text(path, head + entry + ("\n" + rest if rest else ""))
