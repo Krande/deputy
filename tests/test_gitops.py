@@ -80,6 +80,39 @@ def test_set_image_raises_when_kind_absent():
         )
 
 
+@pytest.mark.parametrize(
+    "bad_path",
+    [
+        "spec.template.spec.containers.0.imgae",
+        "spec.template.spec.containers.0.0",
+        "imgae",
+        "kind.0",
+    ],
+)
+def test_set_image_raises_when_last_key_absent(bad_path):
+    with pytest.raises(ValueError, match="does not exist"):
+        set_image(
+            DEPLOY,
+            kind="Deployment",
+            image_path=bad_path,
+            image="ghcr.io/owner/app:1.2.3",
+        )
+
+
+@pytest.mark.parametrize("index", ["0", "-1"])
+def test_set_image_updates_sequence_item_at_leaf_index(index):
+    manifest = "kind: Custom\nspec:\n  images:\n    - ghcr.io/owner/app:0.1.0\n"
+    out, matched = set_image(
+        manifest,
+        kind="Custom",
+        image_path=f"spec.images.{index}",
+        image="ghcr.io/owner/app:1.2.3",
+    )
+    assert matched == 1
+    assert "ghcr.io/owner/app:1.2.3" in out
+    assert "0.1.0" not in out
+
+
 def test_gitops_update_flow_reads_patches_writes_and_commits():
     files = {"gitops/deploy.yaml": DEPLOY}
     commits: list[dict] = []
