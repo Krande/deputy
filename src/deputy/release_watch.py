@@ -188,6 +188,21 @@ def oldest_version(versions: list[str]) -> str:
     return min(versions, key=functools.cmp_to_key(compare_versions))
 
 
+def _match_capture(m: re.Match[str], pattern: str) -> str:
+    """Capture group 1 when the pattern defines one, else the whole match.
+
+    Raises ``ValueError`` when a pattern defines capture group 1 and that group
+    did not participate in the match (for example ``lib(?:==(\\S+))?`` matching
+    ``lib``), rather than returning ``None`` or splicing into span ``(-1, -1)``.
+    """
+    if not m.groups():
+        return m.group(0)
+    val = m.group(1)
+    if val is None:
+        raise ValueError(f"pattern {pattern!r} matched {m.group(0)!r} without capturing group 1")
+    return val
+
+
 def find_pinned(text: str, pattern: str) -> str | None:
     """Return the currently-pinned version in ``text`` per ``pattern``.
 
@@ -197,7 +212,7 @@ def find_pinned(text: str, pattern: str) -> str | None:
     m = re.search(pattern, text)
     if m is None:
         return None
-    return m.group(1) if m.groups() else m.group(0)
+    return _match_capture(m, pattern)
 
 
 def replace_pinned(
@@ -218,7 +233,8 @@ def replace_pinned(
     def _sub(m: re.Match[str]) -> str:
         nonlocal count
         whole = m.group(0)
-        if only_older and not is_newer(new_version, m.group(1) if m.groups() else whole):
+        captured = _match_capture(m, pattern)
+        if only_older and not is_newer(new_version, captured):
             return whole
         count += 1
         if not m.groups():
@@ -379,7 +395,7 @@ def target_locations(target: dict) -> list[tuple[str, str]]:
 
 def find_all_pinned(text: str, pattern: str) -> list[str]:
     """Every version ``pattern`` captures in ``text`` (group 1, else the whole match)."""
-    return [m.group(1) if m.groups() else m.group(0) for m in re.finditer(pattern, text)]
+    return [_match_capture(m, pattern) for m in re.finditer(pattern, text)]
 
 
 def env_name(prefix: str, name: str) -> str:

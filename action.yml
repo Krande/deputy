@@ -166,16 +166,16 @@ runs:
         # For the script above, which removes them before it starts deputy.
         DEPUTY_COMMAND: ${{ inputs.command }}
         DEPUTY_ARGS: ${{ inputs.args }}
-        # Passed unconditionally, including when empty, which is safe BECAUSE of
-        # how deputy reads them: the three DEPUTY_* vars below are
+        # A composite action cannot omit an env key conditionally, so each falls
+        # back to the job's `env:` value when the input is left out (an explicit
+        # input still wins). When neither is set the value is "", which is safe
+        # BECAUSE of how deputy reads them: the three DEPUTY_* vars below are
         # `os.environ.get(X) or <default>`, so "" falls through to the default,
         # and HAS_SOURCE_KEY is compared `== "true"`, so "" is simply false.
-        # A composite action cannot omit an env key conditionally, so this
-        # depends on that and would need revisiting if any of them switched to
-        # a presence check.
-        GITHUB_TOKEN: ${{ inputs.github-token }}
-        GH_TOKEN: ${{ inputs.github-token }}
-        HAS_SOURCE_KEY: ${{ inputs.has-source-key }}
-        DEPUTY_TOML: ${{ inputs.config }}
-        DEPUTY_MARKER: ${{ inputs.marker }}
-        DEPUTY_DEFAULT_LABEL: ${{ inputs.default-label }}
+        # This would need revisiting if any of them switched to a presence check.
+        GITHUB_TOKEN: ${{ inputs.github-token || env.GITHUB_TOKEN }}
+        GH_TOKEN: ${{ inputs.github-token || env.GH_TOKEN }}
+        HAS_SOURCE_KEY: ${{ inputs.has-source-key || env.HAS_SOURCE_KEY }}
+        DEPUTY_TOML: ${{ inputs.config || env.DEPUTY_TOML }}
+        DEPUTY_MARKER: ${{ inputs.marker || env.DEPUTY_MARKER }}
+        DEPUTY_DEFAULT_LABEL: ${{ inputs.default-label || env.DEPUTY_DEFAULT_LABEL }}

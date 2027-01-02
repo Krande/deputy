@@ -184,6 +184,46 @@ def _let_go_of_edits(cwd: str, start: str, added: Sequence[str], runner: Runner)
     return True
 
 
+def _diff_tree(cwd: str, *revs: str) -> bytes | None:
+    """Raw recursive diff-tree output (paths, modes, blobs) for ``revs``, or None on failure."""
+    res = subprocess.run(
+        [
+            "git",
+            "-C",
+            cwd,
+            "diff-tree",
+            "-r",
+            "--no-commit-id",
+            "--raw",
+            "--no-renames",
+            "-z",
+            *revs,
+        ],
+        check=False,
+        capture_output=True,
+    )
+    return res.stdout if res.returncode == 0 else None
+
+
+def _same_change(cwd: str, branch: str) -> bool:
+    """Does ``origin/<branch>`` already carry the exact same change as ``HEAD``?
+
+    Compares paths, modes and blobs only, so a repeat run for the same version
+    (including after the base moved in unrelated files, or with a different commit
+    message) does not force-push a new commit and restart CI. Uses the merge-base
+    when history is present (catching extra commits or a branch already merged and
+    reverted on base), and falls back to the remote commit's own diff in a shallow
+    checkout where the base moved on.
+    """
+    remote = f"refs/remotes/origin/{branch}"
+    ours = _diff_tree(cwd, "HEAD")
+    if not ours:
+        return False
+    base = _git_output(cwd, "merge-base", "HEAD^", remote)
+    theirs = _diff_tree(cwd, base, remote) if base else _diff_tree(cwd, remote)
+    return bool(theirs) and theirs == ours
+
+
 def commit_to_branch(
     cwd: str,
     branch: str,
@@ -199,6 +239,9 @@ def commit_to_branch(
 
     Returns whether it committed. ``False`` means ``paths`` held no change, so
     nothing was pushed either, and there may be no such branch to open a PR from.
+    When ``origin/<branch>`` already holds the exact same change (by paths, modes
+    and blobs), the push is skipped and ``True`` is still returned so the caller
+    can open or update a PR for the existing branch.
 
     Used by the release-watch flow to land a dependency bump on a dedicated,
     per-target branch (one open PR per target). The branch is recreated from the
@@ -243,6 +286,7 @@ def commit_to_branch(
     #
     # Tolerated rather than checked: a first run has no such branch, and "the
     # remote does not have it" is the normal answer, not a failure.
+    fetched = False
     with contextlib.suppress(subprocess.CalledProcessError):
         runner(
             [
@@ -254,6 +298,17 @@ def commit_to_branch(
                 f"+refs/heads/{branch}:refs/remotes/origin/{branch}",
             ]
         )
+        fetched = True
+    if not fetched:
+        # Clear any stale tracking ref left over from a branch deleted on origin,
+        # so `--force-with-lease` does not reject recreating it with "stale info".
+        remote_ref = f"refs/remotes/origin/{branch}"
+        if _git_output(cwd, "rev-parse", "--verify", "--quiet", remote_ref):
+            subprocess.run(
+                ["git", "-C", cwd, "update-ref", "-d", remote_ref],
+                check=False,
+                capture_output=True,
+            )
     runner(["git", "-C", cwd, "checkout", "-B", branch])
     # `finally`, not a trailing call: a failed push must still leave the checkout
     # on `base`. Otherwise one target's failure would hand the next target a HEAD
@@ -271,7 +326,22 @@ def commit_to_branch(
                 runner(["git", "-C", cwd, "reset", "-q", "HEAD", "--", *paths])
             raise
         if push:
-            runner(["git", "-C", cwd, "push", "--force-with-lease", "-u", "origin", branch])
+            if fetched and _same_change(cwd, branch):
+                print(f"{branch}: origin already has this change; skipping push")
+            else:
+                remote_sha = (
+                    _git_output(
+                        cwd, "rev-parse", "--verify", "--quiet", f"refs/remotes/origin/{branch}"
+                    )
+                    if fetched
+                    else None
+                )
+                lease = (
+                    f"--force-with-lease=refs/heads/{branch}:{remote_sha}"
+                    if remote_sha
+                    else "--force-with-lease"
+                )
+                runner(["git", "-C", cwd, "push", lease, "-u", "origin", branch])
         return True
     finally:
         leave = ["git", "-C", cwd, "checkout"]
