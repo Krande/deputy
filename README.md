@@ -45,6 +45,10 @@ as in a shell, but no shell reads it: `$VAR`, `$(...)`, backticks, globs, `~`, `
 expression: `--summary "${{ github.step_summary }}"` instead of
 `--summary "$GITHUB_STEP_SUMMARY"`.
 
+Leaving an optional input (`github-token`, `has-source-key`, `config`, `marker`,
+`default-label`) out keeps the matching variable from the job's `env:`; passing
+the input overrides it.
+
 Why this and not `pip install` in a `run:` step:
 
 * **One version per call site, where tooling can see it.** A version inside a
